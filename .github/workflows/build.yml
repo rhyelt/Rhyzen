@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             file: rhyzen
             name: rhyzen-linux-x86_64
           - os: windows-latest
