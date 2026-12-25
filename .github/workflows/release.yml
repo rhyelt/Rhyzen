@@ -1,0 +1,35 @@
+name: release
+
+# Attach the binaries of finished build runs to a draft release and publish it.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+      linux_run:
+        description: Build run that holds the Linux binary
+        required: true
+      windows_run:
+        description: Build run that holds the Windows binary
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      LINUX_RUN: ${{ inputs.linux_run }}
+      WINDOWS_RUN: ${{ inputs.windows_run }}
+    steps:
+      - run: |
+          gh run download "$LINUX_RUN" -n rhyzen-linux-x86_64
+          gh run download "$WINDOWS_RUN" -n rhyzen-windows-x86_64.exe
+          sha256sum rhyzen-linux-x86_64 rhyzen-windows-x86_64.exe > SHA256SUMS
+          gh release upload "$TAG" rhyzen-linux-x86_64 rhyzen-windows-x86_64.exe SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false --latest
