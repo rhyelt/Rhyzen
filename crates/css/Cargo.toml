@@ -1,0 +1,20 @@
+[package]
+name = "rz-css"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rz-dom.workspace = true
+cssparser.workspace = true
+stylo_static_prefs = "=0.25.0"
+stylo = "0.25"
+stylo_dom = "0.25"
+stylo_traits = "0.25"
+stylo_atoms = "0.25"
+selectors = "0.43"
+web_atoms = "0.3"
+servo_arc = "0.6"
+euclid = "0.22"
+app_units = "0.7"
+url = "2.5"

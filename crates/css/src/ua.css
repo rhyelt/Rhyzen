@@ -1,0 +1,50 @@
+html,body,div,p,h1,h2,h3,h4,h5,h6,ul,ol,pre,blockquote,header,footer,main,nav,section,article,aside,form,fieldset,figure,figcaption,dl,dt,dd,hr,address,details,summary,menu,caption,thead,tbody,tfoot { display: block }
+head,script,style,title,meta,link,template,noscript,datalist,dialog:not([open]),[hidden],input[type=hidden],source,track,area,map,param,option { display: none }
+li { display: list-item }
+table { display: table; border-spacing: 2px; text-align: start }
+tr { display: table-row }
+td,th { display: table-cell; padding: 1px; vertical-align: inherit }
+tbody,thead,tfoot { vertical-align: middle }
+tr { vertical-align: middle }
+thead { display: table-header-group }
+tbody { display: table-row-group }
+tfoot { display: table-footer-group }
+caption { display: table-caption; text-align: center }
+th { font-weight: bold; text-align: -moz-center }
+body { margin: 8px }
+h1 { font-size: 2em; font-weight: bold; margin: .67em 0 }
+h2 { font-size: 1.5em; font-weight: bold; margin: .83em 0 }
+h3 { font-size: 1.17em; font-weight: bold; margin: 1em 0 }
+h4 { font-weight: bold; margin: 1.33em 0 }
+h5 { font-size: .83em; font-weight: bold; margin: 1.67em 0 }
+h6 { font-size: .67em; font-weight: bold; margin: 2.33em 0 }
+p,dl { margin: 1em 0 }
+ul,ol,menu { margin: 1em 0; padding-left: 40px }
+ol { list-style-type: decimal }
+ul ul { list-style-type: circle }
+dd { margin-left: 40px }
+blockquote,figure { margin: 1em 40px }
+pre { white-space: pre; margin: 1em 0 }
+pre,code,kbd,samp,tt { font-family: monospace }
+b,strong { font-weight: bold }
+i,em,cite,var,dfn,address { font-style: italic }
+u,ins { text-decoration: underline }
+a:link { color: #0000ee; text-decoration: underline }
+hr { border-top: 1px solid #888; margin: 8px 0 }
+small,sub,sup { font-size: .83em }
+big { font-size: 1.17em }
+mark { background-color: yellow }
+center { display: block; text-align: -moz-center }
+sub { vertical-align: sub }
+sup { vertical-align: super }
+s,strike,del { text-decoration: line-through }
+summary { display: list-item; list-style-type: none }
+details:not([open]) > :not(summary) { display: none }
+nobr { white-space: nowrap }
+img,button,input,select,textarea,canvas,iframe,video,svg { display: inline-block }
+button { text-align: -moz-center }
+button,input,select,textarea { border: 1px solid #767676; border-radius: 3px; padding: 2px 6px; font-size: 13px; font-family: sans-serif; color: black; background-color: white }
+button,input[type=submit],input[type=button] { background-color: #efefef; text-align: center }
+input,select { width: 160px }
+input[type=submit],input[type=button] { width: auto }
+input[type=checkbox],input[type=radio] { width: 13px; height: 13px; padding: 0 }

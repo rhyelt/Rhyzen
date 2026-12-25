@@ -1,0 +1,14 @@
+<!doctype html><div id=o></div><script>
+const o={n:0,add(x){this.n+=x;return this}};for(let i=0;i<3e4;i++)o.add(i);
+function f(n){return n<2?n:f(n-1)+f(n-2)}f(20);
+let a=[];for(let i=0;i<3e4;i++)a.push({i,s:'k'+(i%7),t:[i]});
+a.filter(x=>x.s==='k1').map(x=>x.i).reduce((p,q)=>p+q,0);a.sort((x,y)=>y.i-x.i);JSON.parse(JSON.stringify(a.slice(0,3000)));
+let s='';for(let i=0;i<3e4;i++)s+='ab';s.split('b').join('-').replace(/a-/g,'x').indexOf('zz');
+const m=new Map(),t=new Set();for(let i=0;i<3e4;i++){m.set('k'+i,i);t.add(i%100)}for(const [k,v] of m)if(!t.has(v%100))throw 1;
+class A{#x=0;inc(){this.#x++;return this}};class B extends A{twice(){return super.inc().inc()}};const b=new B();for(let i=0;i<1e4;i++)b.twice();
+for(let i=0;i<2000;i++){try{if(i%3)throw new Error('e')}catch(e){}}
+function*g(){for(let i=0;i<5000;i++)yield i}for(const v of g());
+(async()=>{for(let i=0;i<3000;i++)await i})();
+const box=document.getElementById('o');for(let i=0;i<1500;i++){const d=document.createElement('div');d.className='c c'+(i%5);d.innerHTML='<span>'+i+'</span>';box.appendChild(d);d.matches('.c1');d.closest('div')}
+document.querySelectorAll('.c span').length;document.body.getBoundingClientRect();
+</script>

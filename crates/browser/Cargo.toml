@@ -1,0 +1,28 @@
+[package]
+name = "rhyzen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rz-dom.workspace = true
+rz-css.workspace = true
+rz-net.workspace = true
+rz-layout.workspace = true
+rz-js.workspace = true
+rz-store.workspace = true
+tokio.workspace = true
+url.workspace = true
+log.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+webrender = "=0.70.1"
+webrender_api = "=0.70.0"
+gleam = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+tiny-skia = "0.12"
+resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
+wuff = "0.2"
+mimalloc = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"

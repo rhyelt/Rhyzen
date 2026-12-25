@@ -1,0 +1,15 @@
+[package]
+name = "rustcache"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[dependencies]
+blake3 = "1"
+
+[profile.release]
+lto = true
+strip = true
+
+# A tool of its own, not part of the browser workspace.
+[workspace]

@@ -1,0 +1,48 @@
+[patch.crates-io]
+# Boa with Rhyzen's JIT (src/vm/jit.rs).
+boa_engine = { path = "vendor/boa_engine" }
+boa_ast = { path = "vendor/boa_ast" }
+boa_gc = { path = "vendor/boa_gc" }
+
+[workspace]
+exclude = ["vendor"]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[workspace.dependencies]
+rz-dom = { path = "crates/dom" }
+rz-css = { path = "crates/css" }
+rz-net = { path = "crates/net" }
+rz-layout = { path = "crates/layout" }
+rz-js = { path = "crates/js" }
+rz-store = { path = "crates/store" }
+html5ever = "0.40"
+cssparser = "0.38"
+url = "2.5"
+log = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Optimised but quick to rebuild, for day-to-day testing: `cargo build --profile fast`.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false
+
+# Line numbers in backtraces without full debug info.
+[profile.dev]
+debug = "line-tables-only"

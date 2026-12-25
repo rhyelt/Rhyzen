@@ -1,0 +1,35 @@
+[package]
+name = "rz-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+url.workspace = true
+log.workspace = true
+tokio.workspace = true
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "webpki-tokio", "aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "tls12", "std"] }
+webpki-roots = "1"
+http-body-util = "0.1"
+flate2 = "1"
+brotli-decompressor = "5"
+psl = "2"
+base64 = "0.22"
+aws-lc-rs = "1"
+cookie_store = "0.22"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+flate2 = "1"
+[dependencies.tokio-tungstenite]
+version = "0.28"
+default-features = false
+features = ["connect", "handshake", "rustls-tls-webpki-roots"]
+
+[dependencies.futures-util]
+version = "0.3"
+default-features = false
+features = ["sink"]

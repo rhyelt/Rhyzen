@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            file: rhyzen
+            name: rhyzen-linux-x86_64
+          - os: windows-latest
+            file: rhyzen.exe
+            name: rhyzen-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Install NASM
+        if: runner.os == 'Windows'
+        run: choco install nasm -y && echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
+      - name: Update Rust
+        run: rustup update stable && rustup default stable
+      - name: Build
+        run: cargo build --release --locked
+      - name: Rename
+        shell: bash
+        run: mv "target/release/${{ matrix.file }}" "${{ matrix.name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+          if-no-files-found: error

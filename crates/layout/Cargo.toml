@@ -1,0 +1,13 @@
+[package]
+name = "rz-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rz-dom.workspace = true
+rz-css.workspace = true
+fontdb = "0.23"
+rustybuzz = "0.20"
+unicode-bidi = "0.3"
+ttf-parser = "0.25"

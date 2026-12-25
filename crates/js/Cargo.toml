@@ -1,0 +1,18 @@
+[package]
+name = "rz-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+aws-lc-rs = "1"
+rz-dom.workspace = true
+rz-css.workspace = true
+rz-net.workspace = true
+url.workspace = true
+log.workspace = true
+boa_engine = { version = "0.22", features = ["annex-b"] }
+boa_gc = "0.22"
+tiny-skia = "0.12"
+tokio.workspace = true
