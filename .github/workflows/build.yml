@@ -63,8 +63,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          /c/msys64/usr/bin/pacman -Sy --noconfirm mingw-w64-x86_64-mesa
-          echo "RHYZEN_TRAIN_DLLS=C:/msys64/mingw64/bin" >> "$GITHUB_ENV"
+          /c/msys64/usr/bin/pacman -Sy --noconfirm mingw-w64-ucrt-x86_64-mesa
+          echo "RHYZEN_TRAIN_DLLS=C:/msys64/ucrt64/bin" >> "$GITHUB_ENV"
       - name: Profile-guided build
         if: runner.os == 'Linux'
         run: xvfb-run -a -s "-screen 0 1280x900x24" tools/pgo/build.sh
