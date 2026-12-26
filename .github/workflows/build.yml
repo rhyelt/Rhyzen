@@ -58,23 +58,33 @@ jobs:
       - name: Update Rust
         run: rustup update stable && rustup default stable && rustup component add llvm-tools-preview
       # Windows runners have no OpenGL the browser can use; Mesa renders in
-      # software, for the training runs only. It is not shipped.
+      # software, for the start-up check only. It is not shipped.
       - name: Install software OpenGL
         if: runner.os == 'Windows'
         shell: bash
         run: |
           /c/msys64/usr/bin/pacman -Sy --noconfirm mingw-w64-ucrt-x86_64-mesa
-          echo "RHYZEN_TRAIN_DLLS=C:/msys64/ucrt64/bin" >> "$GITHUB_ENV"
       - name: Profile-guided build
         if: runner.os == 'Linux'
         run: xvfb-run -a -s "-screen 0 1280x900x24" tools/pgo/build.sh
-      - name: Profile-guided build
+      # The profile training runs do not work on Windows yet, so this is a plain
+      # optimised build, checked by making it render one page.
+      - name: Build
         if: runner.os == 'Windows'
-        shell: bash
-        run: tools/pgo/build.sh
+        run: cargo build --release --locked
+      - name: Start-up check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item C:\msys64\ucrt64\bin\*.dll target\release\
+          $p = Start-Process target\release\rhyzen.exe -ArgumentList 'tools/pgo/train.html','--screenshot','shot.png' -PassThru -RedirectStandardOutput out.log -RedirectStandardError err.log
+          if (-not $p.WaitForExit(150000)) { $p.Kill(); throw 'rhyzen.exe did not finish' }
+          Get-Content out.log, err.log
+          "exit code 0x{0:X8}" -f $p.ExitCode
+          if (-not (Test-Path shot.png)) { throw 'rhyzen.exe rendered nothing' }
       - name: Rename
         shell: bash
-        run: mv "target/pgo/use/release/${{ matrix.file }}" "${{ matrix.name }}"
+        run: mv "target/${{ runner.os == 'Linux' && 'pgo/use/' || '' }}release/${{ matrix.file }}" "${{ matrix.name }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
