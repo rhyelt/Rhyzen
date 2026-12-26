@@ -75,6 +75,9 @@ jobs:
       - name: Start-up check
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          GALLIUM_DRIVER: llvmpipe
+          RHYZEN_TIMING: "1"
         run: |
           Copy-Item C:\msys64\ucrt64\bin\*.dll target\release\
           $p = Start-Process target\release\rhyzen.exe -ArgumentList 'tools/pgo/train.html','--screenshot','shot.png' -PassThru -RedirectStandardOutput out.log -RedirectStandardError err.log
@@ -83,9 +86,11 @@ jobs:
           "exit code 0x{0:X8}" -f $p.ExitCode
           if (-not (Test-Path shot.png)) { throw 'rhyzen.exe rendered nothing' }
       - name: Rename
+        if: ${{ !cancelled() }}
         shell: bash
         run: mv "target/${{ runner.os == 'Linux' && 'pgo/use/' || '' }}release/${{ matrix.file }}" "${{ matrix.name }}"
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: ${{ matrix.name }}
           path: ${{ matrix.name }}
