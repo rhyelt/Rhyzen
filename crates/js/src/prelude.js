@@ -82,7 +82,7 @@ class EventTarget {
 }
 
 const EVENTS = ["click", "input", "change", "submit", "load", "error", "keydown", "keyup", "mouseover", "mouseout",
-  "mousedown", "mouseup", "focus", "blur", "scroll", "resize", "popstate", "hashchange"];
+  "mousedown", "mouseup", "focus", "blur", "scroll", "resize", "popstate", "hashchange", "message", "messageerror"];
 function eventProps(proto) {
   for (const name of EVENTS) {
     Object.defineProperty(proto, "on" + name, {
@@ -275,6 +275,8 @@ class Element extends Node {
   get innerHTML() { return rz("html", this._id); }
   set innerHTML(v) { rz("setHtml", this._id, String(v)); }
   get outerHTML() { return rz("outerHtml", this._id); }
+  get nonce() { return this.getAttribute("nonce") ?? ""; }
+  set nonce(v) { this.setAttribute("nonce", v); }
   get innerText() { return this.textContent; }
   set innerText(v) { this.textContent = v; }
   insertAdjacentHTML(where, html) {
@@ -471,7 +473,13 @@ class Document extends Node {
       hasFeature: () => true,
     };
   }
-  write(...s) { this.body?.insertAdjacentHTML("beforeend", s.join("")); }
+  write(...s) {
+    if (!this.body) return;
+    const t = this.createElement("body");
+    t.innerHTML = s.join("");
+    rz("written", t._id);
+    this.body.append(...t.childNodes);
+  }
   _parentTarget() { return g; }
 }
 let readyState = "loading";
@@ -585,6 +593,7 @@ class Headers {
 }
 class Response {
   constructor(body = "", init = {}) {
+    this._empty = body === null;
     this._body = body === null ? "" : String(body);
     this.status = init.status ?? 200;
     this.statusText = init.statusText ?? "";
@@ -625,21 +634,59 @@ class AbortController {
 }
 
 class XMLHttpRequest extends EventTarget {
-  constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ""; this.response = ""; this.responseType = ""; this._h = []; }
+  constructor() {
+    super();
+    this.readyState = 0; this.status = 0; this.statusText = ""; this.responseText = ""; this.response = "";
+    this.responseType = ""; this.responseURL = ""; this.responseXML = null; this.timeout = 0; this.withCredentials = false;
+    this.upload = new EventTarget(); this._h = [];
+  }
   _handler(t) { return this["on" + t]; }
   open(method, url, async = true) {
-    if (!async) throw new Error("synchronous XMLHttpRequest is not supported");
+    this._sync = !async; this._res = null; this._h = []; this._run = (this._run ?? 0) + 1;
+    this.status = 0; this.statusText = ""; this.responseText = ""; this.response = "";
     this._method = method; this._url = url; this._ready(1);
   }
-  setRequestHeader(k, v) { this._h.push([k, v]); }
+  setRequestHeader(k, v) { this._h.push([String(k), String(v)]); }
+  overrideMimeType() {}
   getResponseHeader(k) { return this._res ? this._res.headers.get(k) : null; }
+  getAllResponseHeaders() {
+    if (!this._res) return "";
+    let all = "";
+    this._res.headers.forEach((v, k) => { all += k + ": " + v + "\r\n"; });
+    return all;
+  }
+  abort() {
+    this._run = (this._run ?? 0) + 1;
+    this._abort?.abort();
+    if (this.readyState > 0 && this.readyState < 4) this._done("abort");
+    this.readyState = 0;
+  }
   _ready(s) { this.readyState = s; this.dispatchEvent(new Event("readystatechange")); }
+  _done(type) {
+    this._ready(4);
+    this.dispatchEvent(new Event(type)); this.dispatchEvent(new Event("loadend"));
+  }
+  _finish(status, statusText, url, text, headers) {
+    this._res = { headers };
+    this.status = status; this.statusText = statusText; this.responseURL = url; this.responseText = text;
+    this.response = this.responseType === "json" ? JSON.parse(text) : text;
+  }
   send(body) {
-    fetch(this._url, { method: this._method, headers: this._h, body }).then(async (res) => {
-      this._res = res; this.status = res.status; this.responseText = await res.text();
-      this.response = this.responseType === "json" ? JSON.parse(this.responseText) : this.responseText;
-      this._ready(4); this.dispatchEvent(new Event("load")); this.dispatchEvent(new Event("loadend"));
-    }).catch(() => { this._ready(4); this.dispatchEvent(new Event("error")); this.dispatchEvent(new Event("loadend")); });
+    if (this._sync) {
+      const [status, text, raw] = rz("fetch", 0, String(this._url), String(this._method).toUpperCase(), body == null ? null : String(body), this._h);
+      const headers = new Headers(raw.split("\r\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 2)]));
+      this._finish(status, "", rz("resolve", String(this._url)) ?? String(this._url), text, headers);
+      this._done("load");
+      return;
+    }
+    const run = this._run;
+    this._abort = new AbortController();
+    fetch(this._url, { method: this._method, headers: this._h, body, signal: this._abort.signal }).then(async (res) => {
+      const text = await res.text();
+      if (run !== this._run) return;
+      this._finish(res.status, res.statusText, res.url, text, res.headers);
+      this._done("load");
+    }).catch(() => { if (run === this._run) this._done("error"); });
   }
 }
 Object.defineProperty(XMLHttpRequest.prototype, "onreadystatechange", { writable: true, value: null });
@@ -723,7 +770,7 @@ g.IntersectionObserver = class IntersectionObserver {
   takeRecords() { return []; }
 };
 wrappers.set(0, g.document);
-g.navigator = { userAgent: rz("userAgent"), language: "en-US", languages: ["en-US", "en"], onLine: true, cookieEnabled: true, platform: "" };
+g.navigator = { userAgent: rz("userAgent"), language: "en-US", languages: ["en-US", "en"], onLine: true, cookieEnabled: true, platform: /Windows/.test(rz("userAgent")) ? "Win32" : /Mac OS/.test(rz("userAgent")) ? "MacIntel" : "Linux x86_64" };
 Object.defineProperty(g, "innerWidth", { get: () => rz("viewport")[0] });
 Object.defineProperty(g, "innerHeight", { get: () => rz("viewport")[1] });
 g.devicePixelRatio = 1;
@@ -749,6 +796,8 @@ Object.assign(g, { CSS, Event, CustomEvent, EventTarget, Node, Element, HTMLElem
 
 /*WEBAPI*/
 // ---- entry points called by the browser ----
+// In a worker, the context that started it.
+let owner = null;
 return {
   dispatch(id, type, bubbles, extra) {
     const target = id === null ? g : wrap(id);
@@ -783,6 +832,38 @@ return {
     if (!p) return;
     pending.delete(id);
     error === null ? p.resolve(new Response(body, { status, url, headers })) : p.reject(new TypeError("Failed to fetch: " + error));
+  },
+  letter(source, data, origin, ids) {
+    const ports = ids.map((id) => new MessagePort(id));
+    const worker = workers.get(source);
+    const event = new g.MessageEvent("message");
+    Object.assign(event, { data: decode(data, ports), ports, origin: worker || source === owner ? "" : origin, source: worker || source === owner ? null : windowProxy(source) });
+    (worker ?? g).dispatchEvent(event);
+  },
+  port(id, data, ids) {
+    const port = portMap.get(id);
+    if (!port) rz("portForward", id, data, ids);
+    else if (port._on) port._deliver([data, ids]);
+    else port._queue.push([data, ids]);
+  },
+  frame(parent, top) {
+    g.parent = windowProxy(parent);
+    g.top = windowProxy(top);
+    g.frameElement = null;
+  },
+  worker(from, name) {
+    owner = from;
+    for (const k of ["window", "document", "parent", "top", "frames", "frameElement", "localStorage", "sessionStorage", "alert", "confirm", "prompt", "history"]) delete g[k];
+    g.name = name;
+    g.postMessage = (data, transfer) => postTo(owner, data, "*", transfer);
+    g.close = () => rz("close");
+    g.importScripts = (...urls) => { for (const u of urls) rz("importScript", String(u)); };
+    g.WorkerGlobalScope = g.DedicatedWorkerGlobalScope = class { static [Symbol.hasInstance](v) { return v === g; } };
+  },
+  workerFailed(id) {
+    const worker = workers.get(id);
+    workers.delete(id);
+    worker?.dispatchEvent(new Event("error"));
   },
   socket(id, kind, data) {
     const s = sockets.get(id);

@@ -46,5 +46,6 @@ button { text-align: -moz-center }
 button,input,select,textarea { border: 1px solid #767676; border-radius: 3px; padding: 2px 6px; font-size: 13px; font-family: sans-serif; color: black; background-color: white }
 button,input[type=submit],input[type=button] { background-color: #efefef; text-align: center }
 input,select { width: 160px }
+button,select,input[type=submit],input[type=button],input[type=reset] { box-sizing: border-box }
 input[type=submit],input[type=button] { width: auto }
 input[type=checkbox],input[type=radio] { width: 13px; height: 13px; padding: 0 }

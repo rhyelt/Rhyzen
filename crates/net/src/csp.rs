@@ -29,10 +29,20 @@ impl Policy {
         }
     }
 
+    /// Add another set of policies; all must still allow a load.
+    pub fn merge(&mut self, other: Policy) {
+        self.policies.extend(other.policies);
+    }
+
     fn all(&self, directive: &str, allows: impl Fn(&[String]) -> bool) -> bool {
+        self.first_of(&[directive, "default-src"], allows)
+    }
+
+    /// Each policy is judged by the first of `directives` it names.
+    fn first_of(&self, directives: &[&str], allows: impl Fn(&[String]) -> bool) -> bool {
         self.policies.iter().all(|p| {
             let find = |n: &str| p.iter().find(|(d, _)| d == n).map(|(_, v)| v.as_slice());
-            match find(directive).or_else(|| find("default-src")) {
+            match directives.iter().find_map(|d| find(d)) {
                 Some(sources) => allows(sources),
                 None => true,
             }
@@ -49,6 +59,36 @@ impl Policy {
                 return false;
             }
             sources.iter().any(|s| source_matches(s, page, target))
+        })
+    }
+
+    /// A script file asked for by an already trusted script (`createElement`,
+    /// `import`) rather than by the page's markup: `'strict-dynamic'` passes
+    /// that trust on.
+    pub fn allows_loaded_script(&self, page: &Url, target: &Url, nonce: Option<&str>) -> bool {
+        self.all("script-src", |sources| {
+            sources.iter().any(|s| s == "'strict-dynamic'") || has_nonce(sources, nonce) || sources.iter().any(|s| source_matches(s, page, target))
+        })
+    }
+
+    /// May this document put `target` in an `<iframe>`?
+    pub fn allows_frame(&self, page: &Url, target: &Url) -> bool {
+        self.first_of(&["frame-src", "child-src", "default-src"], |sources| sources.iter().any(|s| source_matches(s, page, target)))
+    }
+
+    /// May this document start a worker from `target`?
+    pub fn allows_worker(&self, page: &Url, target: &Url) -> bool {
+        self.first_of(&["worker-src", "child-src", "script-src", "default-src"], |sources| {
+            sources.iter().any(|s| source_matches(s, page, target))
+        })
+    }
+
+    /// `frame-ancestors` of a framed document at `own`: every page around it
+    /// must be listed. `None` if no policy says.
+    pub fn allows_ancestors(&self, own: &Url, ancestors: &[Url]) -> Option<bool> {
+        let says = self.policies.iter().any(|p| p.iter().any(|(d, _)| d == "frame-ancestors"));
+        says.then(|| {
+            self.first_of(&["frame-ancestors"], |sources| ancestors.iter().all(|a| sources.iter().any(|s| source_matches(s, own, a))))
         })
     }
 
@@ -134,5 +174,23 @@ mod hash_tests {
         p.add("script-src 'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI=' 'unsafe-inline'");
         assert!(p.allows_inline_element("script-src", None, "alert(1)"));
         assert!(!p.allows_inline_element("script-src", None, "alert(2)"));
+    }
+}
+
+#[cfg(test)]
+mod strict_dynamic_tests {
+    use super::*;
+
+    #[test]
+    fn trust_passes_to_loaded_scripts_only() {
+        let mut p = Policy::default();
+        p.add("script-src 'nonce-a' 'strict-dynamic'");
+        let page = Url::parse("https://example.com/").unwrap();
+        let other = Url::parse("https://cdn.example.net/x.js").unwrap();
+        assert!(!p.allows_url("script-src", &page, &other, None));
+        assert!(p.allows_loaded_script(&page, &other, None));
+        let mut p = Policy::default();
+        p.add("script-src 'self'");
+        assert!(!p.allows_loaded_script(&page, &other, None));
     }
 }

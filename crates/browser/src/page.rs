@@ -78,7 +78,13 @@ impl Shared {
         for (key, value) in store.as_ref().and_then(|s| s.load_storage(SETTINGS).ok()).unwrap_or_default() {
             settings.set(&key, &value);
         }
-        Shared { fetcher: Fetcher::new(), fonts, store, tokio, local_storage: Default::default(), settings: Mutex::new(settings) }
+        let fetcher = Fetcher::new();
+        // A screenshot run (no profile) leaves no cache either, unless told to.
+        let cache = std::env::var_os("RHYZEN_CACHE").map(std::path::PathBuf::from).or_else(|| store.as_ref().and_then(|_| crate::download::cache_dir()));
+        if let Some(dir) = cache {
+            fetcher.persist_cache(dir);
+        }
+        Shared { fetcher, fonts, store, tokio, local_storage: Default::default(), settings: Mutex::new(settings) }
     }
 
     /// Write every origin's `localStorage` back to disk.
@@ -162,6 +168,11 @@ enum Message {
     Script { generation: u64, completion: Completion },
     CssImage { generation: u64, url: Arc<str>, image: Option<Decoded> },
     Font { scope: u64, id: usize, data: Option<Vec<u8>> },
+    /// The document's scripts have arrived.
+    FrameLoaded { generation: u64, frame: u32, load: u64, result: Result<Response, rz_net::Error> },
+    /// A message for one of the frames.
+    Framed(u32, Box<Message>),
+    Scripts { generation: u64, scripts: Vec<NodeId>, fetched: Vec<(Url, Result<Response, rz_net::Error>)> },
 }
 
 
@@ -198,7 +209,12 @@ pub fn spawn(shared: Arc<Shared>, updates: Sender<Update>, wake: impl Fn() + Sen
                 redraw: false,
                 unsent: false,
                 new_document: false,
-                next_tick: None,
+                current: 0,
+                frames: HashMap::new(),
+                next_load: 0,
+                typing_in: 0,
+                loaded_frames: Vec::new(),
+                frame_requests: Vec::new(),
             }
             .run(rx)
         })?;
@@ -227,7 +243,13 @@ struct Page {
     canvas_revisions: u64,
     focus: Option<NodeId>,
     title: String,
+    next_tick: Option<Instant>,
+    /// The document revision whose `<iframe>` elements are known.
+    scanned: Option<u64>,
 }
+
+#[path = "frames.rs"]
+mod frames;
 
 /// A navigation that is waiting for its response.
 struct Pending {
@@ -254,48 +276,101 @@ struct Engine {
     /// Laid out since the last frame was sent to the window.
     unsent: bool,
     new_document: bool,
-    next_tick: Option<Instant>,
+    /// The frame standing in for `page` at the moment; 0 for none.
+    current: u32,
+    frames: HashMap<u32, frames::Frame>,
+    next_load: u64,
+    /// The frame last clicked, which gets the keys.
+    typing_in: u32,
+    /// Elements whose frames have loaded, and addresses frames asked for.
+    loaded_frames: Vec<(u32, NodeId)>,
+    frame_requests: Vec<(u32, NodeId, Url)>,
 }
 
 impl Engine {
+    /// Wrap a message so that it comes back to the frame now being worked on.
+    fn address(frame: u32, message: Message) -> Message {
+        if frame == 0 { message } else { Message::Framed(frame, Box::new(message)) }
+    }
+
     fn send(&self, update: Update) {
+        // A frame's page has no say over the window.
+        if self.current != 0 && !matches!(update, Update::Console(_)) {
+            return;
+        }
         let _ = self.updates.send(update);
         (self.wake)();
     }
 
     fn run(mut self, rx: Receiver<Message>) {
         loop {
-            let due = [self.next_tick, self.next_frame].into_iter().flatten().min();
+            let due = [self.next_timer(), self.next_frame].into_iter().flatten().min();
             let wait = due.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
-            match rx.recv_timeout(wait) {
-                Ok(message) => {
-                    self.handle(message);
-                    // Batch whatever else is queued before redrawing.
-                    for _ in 0..256 {
-                        let Ok(message) = rx.try_recv() else { break };
-                        self.handle(message);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+            let first = match rx.recv_timeout(wait) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
+            };
+            // A bug met by one page must not take the tab with it.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.turn(first, &rx))).is_err() {
+                self.recover();
             }
-            if self.next_frame.is_some_and(|t| t <= Instant::now()) {
-                self.next_frame = None;
-                self.redraw = true;
-            }
-            // Show what arrived before running any more script, which can be slow.
-            self.render();
-            if self.next_tick.is_some_and(|t| t <= Instant::now()) {
-                self.tick();
-            }
-            self.after_script();
-            self.render();
         }
+    }
+
+    fn turn(&mut self, first: Option<Message>, rx: &Receiver<Message>) {
+        if let Some(message) = first {
+            self.handle(message);
+            // Batch whatever else is queued before redrawing.
+            for _ in 0..256 {
+                let Ok(message) = rx.try_recv() else { break };
+                self.handle(message);
+            }
+        }
+        if self.next_frame.is_some_and(|t| t <= Instant::now()) {
+            self.next_frame = None;
+            self.redraw = true;
+        }
+        // Show what arrived before running any more script, which can be slow.
+        self.render();
+        for id in self.contexts() {
+            self.within(id, |engine| {
+                if engine.page.as_ref().and_then(|p| p.next_tick).is_some_and(|t| t <= Instant::now()) {
+                    engine.tick();
+                }
+                engine.after_script();
+            });
+        }
+        self.update_frames();
+        self.settle_frames();
+        for id in self.contexts().into_iter().skip(1) {
+            self.within(id, Engine::render);
+        }
+        self.render();
+    }
+
+    /// Give up on the current page after a panic, keeping the tab usable.
+    fn recover(&mut self) {
+        // Its state is unknown, so it is left in memory: dropping it could
+        // panic again and abort the whole browser.
+        std::mem::forget(self.page.take());
+        std::mem::forget(std::mem::take(&mut self.frames));
+        self.current = 0;
+        self.generation += 1;
+        self.pending = None;
+        self.next_frame = None;
+        self.redraw = false;
+        self.send(Update::Loading(false));
+        self.send(Update::Notice("Something went wrong showing this page. Reload to try again.".into()));
     }
 
     fn handle(&mut self, message: Message) {
         match message {
             Message::Command(c) => self.command(c),
+            Message::Framed(id, message) => {
+                self.within(id, |engine| engine.handle(*message));
+            }
+            Message::FrameLoaded { generation, frame, load, result } if generation == self.generation => self.frame_loaded(frame, load, result),
             Message::Loaded { generation, result } if generation == self.generation => self.loaded(result),
             Message::Image { generation, node, image } if generation == self.generation => {
                 if let (Some(page), Some(image)) = (&mut self.page, image) {
@@ -317,6 +392,15 @@ impl Engine {
                     }
                 }
             }
+            Message::Scripts { generation, scripts, fetched } if generation == self.generation => {
+                let ready: Vec<_> = fetched.into_iter().map(|(url, r)| (url, self.shared.tokio.spawn(async move { r }))).collect();
+                if let Some(page) = &mut self.page {
+                    page.preloaded.extend(ready);
+                    self.finish_document(scripts);
+                    self.send(Update::Loading(false));
+                    self.location();
+                }
+            }
             Message::Script { generation, completion } if generation == self.generation => {
                 if let Some(page) = &mut self.page {
                     page.runtime.complete(completion);
@@ -329,14 +413,16 @@ impl Engine {
 
     fn tick(&mut self) {
         let next = self.page.as_mut().and_then(|p| p.runtime.run_timers());
-        self.next_tick = next.map(|d| Instant::now() + d.max(Duration::from_millis(4)));
+        if let Some(page) = &mut self.page {
+            page.next_tick = next.map(|d| Instant::now() + d.max(Duration::from_millis(4)));
+        }
     }
 
     fn dispatch(&mut self, node: Option<NodeId>, kind: &str, bubbles: bool) -> bool {
         let Some(page) = &mut self.page else { return true };
         let ok = page.runtime.dispatch(node, kind, bubbles, None);
         // Timers run from the main loop, after the next frame.
-        self.next_tick = Some(Instant::now());
+        page.next_tick = Some(Instant::now());
         ok
     }
 
@@ -366,7 +452,11 @@ impl Engine {
                     }
                 }
             }
-            Command::Click(x, y) => self.click(x, y),
+            Command::Click(x, y) => {
+                let (frame, x, y) = self.frame_at(x, y);
+                self.typing_in = frame;
+                self.within(frame, |engine| engine.click(x, y));
+            }
             Command::Hover(at) => self.hover(at),
             Command::ScrollElement(node, dy) => {
                 if let Some(page) = &mut self.page {
@@ -377,9 +467,13 @@ impl Engine {
                     }
                 }
             }
-            Command::Text(t) => self.typed(&t),
+            Command::Text(t) => {
+                self.within(self.typing_in, |engine| engine.typed(&t));
+            }
             Command::Redraw => self.redraw = true,
-            Command::Key(k) => self.key(k),
+            Command::Key(k) => {
+                self.within(self.typing_in, |engine| engine.key(k));
+            }
         }
     }
 
@@ -392,6 +486,13 @@ impl Engine {
     }
 
     fn navigate(&mut self, mut request: Request, push: bool) {
+        // A frame may only send itself somewhere, never the window.
+        if self.current != 0 {
+            if request.method == rz_net::hyper_types::Method::GET {
+                self.navigate_frame(request.url);
+            }
+            return;
+        }
         self.generation += 1;
         self.pending = Some(Pending { push });
         self.send(Update::Loading(true));
@@ -495,24 +596,29 @@ impl Engine {
             }
         }
         self.send(Update::Source(html.clone()));
-        self.next_tick = None;
         self.shared.flush_storage();
+        self.frames.clear();
+        self.loaded_frames.clear();
+        self.frame_requests.clear();
         if let Some(old) = self.page.take() {
             self.shared.fonts.lock().unwrap_or_else(|e| e.into_inner()).drop_scope(old.scope);
         }
         let start = Instant::now();
-        let built = self.build(url.clone(), &html, &headers);
+        let built = self.build(url.clone(), &html, &headers, None);
         timing("parse", start);
+        let mut waiting = false;
         match built {
             Ok(page) => {
                 self.page = Some(page);
                 self.new_document = true;
                 self.redraw = true;
-                self.run_document(&url);
+                waiting = self.run_document(&url);
             }
             Err(e) => self.send(Update::Notice(format!("Could not start the page: {e}"))),
         }
-        self.send(Update::Loading(false));
+        if !waiting {
+            self.send(Update::Loading(false));
+        }
         self.location();
         if let (Some(store), Some(page), false) = (&self.shared.store, &self.page, failed || matches!(url.scheme(), "about" | "rhyzen")) {
             let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -534,7 +640,7 @@ impl Engine {
         });
     }
 
-    fn build(&mut self, url: Url, html: &str, headers: &rz_net::hyper_types::HeaderMap) -> Result<Page, String> {
+    fn build(&mut self, url: Url, html: &str, headers: &rz_net::hyper_types::HeaderMap, embed: Option<frames::Embed>) -> Result<Page, String> {
         let doc = rz_dom::parse_html(html);
         let mut policy = Policy::default();
         for v in headers.get_all("content-security-policy") {
@@ -551,14 +657,32 @@ impl Engine {
         }
         let origin = url.origin().ascii_serialization();
         let (sender, generation) = (self.sender.clone(), self.generation);
+        let frame = embed.as_ref().map_or(0, |e| e.id);
         let completions: rz_js::Completions = Arc::new(move |completion| {
-            let _ = sender.send(Message::Script { generation, completion });
+            let _ = sender.send(Engine::address(frame, Message::Script { generation, completion }));
         });
-        let mut host = Host::new(doc, url.clone(), self.shared.fetcher.clone(), self.shared.tokio.clone(), completions);
+        let fetcher = match &embed {
+            Some(e) => self.shared.fetcher.embedded(e.top.clone(), e.opaque),
+            None => self.shared.fetcher.clone(),
+        };
+        let mut host = Host::new(doc, url.clone(), fetcher, self.shared.tokio.clone(), completions);
+        // Storage is kept for the site the user is on, not for embedded ones.
+        let mut persisted = true;
+        if let Some(e) = embed {
+            if let Some(mut inherited) = e.inherited {
+                inherited.merge(policy);
+                policy = inherited;
+            }
+            if !e.scripts {
+                policy.add("script-src 'none'");
+            }
+            persisted = !e.opaque && url.origin() == e.top.origin();
+            (host.router, host.id, host.opaque) = (e.router, e.id, e.opaque);
+        }
         host.policy = policy;
         host.viewport = self.viewport;
         // Opaque origins (file:, data:) get storage that is not persisted.
-        if origin != "null" {
+        if origin != "null" && persisted {
             host.local_storage = self.shared.storage_for(&origin);
         }
         let scope = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
@@ -582,11 +706,28 @@ impl Engine {
             canvas_revisions: 0,
             focus: None,
             title: String::new(),
+            next_tick: None,
+            scanned: None,
         })
     }
 
+    /// The fetcher of the current page, which knows whether it is framed.
+    fn fetcher(&self) -> Fetcher {
+        self.page.as_ref().map_or_else(|| self.shared.fetcher.clone(), |p| p.runtime.host.borrow().fetcher.clone())
+    }
+
     fn start_fetch(&self, request: Request) -> Fetching {
-        let fetcher = self.shared.fetcher.clone();
+        // A `blob:` script is text the document made itself.
+        if request.url.scheme() == "blob" {
+            let text = self.page.as_ref().and_then(|p| p.runtime.host.borrow().blobs.get(request.url.as_str()).cloned());
+            let url = request.url;
+            return self.shared.tokio.spawn(async move {
+                let text = text.ok_or(rz_net::Error::Blocked("unknown blob: address"))?;
+                let headers = Default::default();
+                Ok(Response { url, status: rz_net::hyper_types::StatusCode::OK, headers, body: text.into(), from_cache: false })
+            });
+        }
+        let fetcher = self.fetcher();
         self.shared.tokio.spawn(async move { fetcher.fetch(request).await })
     }
 
@@ -614,11 +755,13 @@ impl Engine {
                 .filter(|&n| doc.tag(n) == Some("script"))
                 .filter(|&n| {
                     let kind = doc.attr(n, "type").unwrap_or("").trim().to_ascii_lowercase();
-                    matches!(&*kind, "" | "text/javascript" | "application/javascript")
+                    matches!(&*kind, "" | "module" | "text/javascript" | "application/javascript")
                 })
                 .filter_map(|n| {
                     let url = base.join(doc.attr(n, "src")?.trim()).ok()?;
-                    host.policy.allows_url("script-src", base, &url, doc.attr(n, "nonce")).then(|| Request::get(url, Kind::Active, Some(base.clone())))
+                    let module = doc.attr(n, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
+                    let kind = if module { Kind::Fetch } else { Kind::Active };
+                    host.policy.allows_url("script-src", base, &url, doc.attr(n, "nonce")).then(|| Request::get(url, kind, Some(base.clone())))
                 })
                 .collect()
         };
@@ -628,10 +771,11 @@ impl Engine {
         }
     }
 
-    /// Load stylesheets and run scripts for a freshly parsed document.
-    fn run_document(&mut self, base: &Url) {
+    /// Load stylesheets and run scripts for a freshly parsed document. Returns
+    /// whether the scripts are still to come.
+    fn run_document(&mut self, base: &Url) -> bool {
         self.preload_scripts(base);
-        let Some(page) = &self.page else { return };
+        let Some(page) = &self.page else { return false };
         enum Source {
             Inline(String),
             External(Request),
@@ -676,7 +820,7 @@ impl Engine {
             let host = page.runtime.host.borrow();
             scripts.extend(host.doc.descendants(NodeId::DOCUMENT).filter(|&n| host.doc.tag(n) == Some("script")));
         }
-        let Some(page) = &mut self.page else { return };
+        let Some(page) = &mut self.page else { return false };
         for ((source, media), response) in sheets.into_iter().zip(responses) {
             match source {
                 Source::Inline(css) => {
@@ -696,8 +840,30 @@ impl Engine {
         // Show the page before its scripts run.
         self.redraw = true;
         self.render();
+        // Scripts still on their way are waited for in the background, so the
+        // page stays usable meanwhile.
+        let Some(page) = &mut self.page else { return false };
+        if !page.preloaded.is_empty() {
+            let waiting = std::mem::take(&mut page.preloaded);
+            let (sender, generation, frame) = (self.sender.clone(), self.generation, self.current);
+            self.shared.tokio.spawn(async move {
+                let mut fetched = Vec::new();
+                for (url, task) in waiting {
+                    let result = task.await.unwrap_or_else(|e| Err(rz_net::Error::Network(e.to_string())));
+                    fetched.push((url, result));
+                }
+                let _ = sender.send(Engine::address(frame, Message::Scripts { generation, scripts, fetched }));
+            });
+            return true;
+        }
+        self.finish_document(scripts);
+        false
+    }
+
+    /// Run the scripts and announce that the document has loaded.
+    fn finish_document(&mut self, scripts: Vec<NodeId>) {
         let start = Instant::now();
-        self.run_scripts(scripts);
+        self.run_scripts(scripts, false);
         timing("scripts", start);
         if let Some(page) = &mut self.page {
             page.runtime.set_ready_state("interactive");
@@ -710,15 +876,17 @@ impl Engine {
         }
         self.dispatch(None, "load", false);
         self.tick();
+        self.frame_finished();
     }
 
     /// Execute classic scripts in order, then deferred ones. ES modules are not
     /// supported.
-    fn run_scripts(&mut self, nodes: Vec<NodeId>) {
+    fn run_scripts(&mut self, nodes: Vec<NodeId>, loaded: bool) {
         let Some(page) = &mut self.page else { return };
         let mut queue = Vec::new();
         let mut deferred = Vec::new();
         let mut maps = Vec::new();
+        let mut failed = Vec::new();
         {
             let mut host = page.runtime.host.borrow_mut();
             let base = host.url.clone();
@@ -742,17 +910,26 @@ impl Engine {
                 let nonce = doc.attr(n, "nonce");
                 match doc.attr(n, "src") {
                     Some(src) => match base.join(src.trim()) {
-                        Ok(url) if host.policy.allows_url("script-src", &base, &url, nonce) => {
+                        Ok(url)
+                            if if loaded && !host.written.contains(&n) {
+                                host.policy.allows_loaded_script(&base, &url, nonce)
+                            } else {
+                                host.policy.allows_url("script-src", &base, &url, nonce)
+                            } =>
+                        {
                             let later = module || doc.attr(n, "defer").is_some() || doc.attr(n, "async").is_some();
                             let kind = if module { Kind::Fetch } else { Kind::Active };
-                            let item = (Some(Request::get(url, kind, Some(base.clone()))), None, module);
+                            let item = (Some(Request::get(url, kind, Some(base.clone()))), None, module, n);
                             if later { deferred.push(item) } else { queue.push(item) }
                         }
-                        _ => refused.push(format!("script blocked: {src}")),
+                        _ => {
+                            refused.push(format!("script blocked: {src}"));
+                            failed.push(n);
+                        }
                     },
                     None => {
                         if host.policy.allows_inline_element("script-src", nonce, &doc.text_content(n)) {
-                            let item = (None, Some(doc.text_content(n)), module);
+                            let item = (None, Some(doc.text_content(n)), module, n);
                             if module { deferred.push(item) } else { queue.push(item) }
                         } else {
                             refused.push("inline script blocked by Content Security Policy".to_owned());
@@ -778,8 +955,11 @@ impl Engine {
             })
             .collect();
         let responses = self.finish_all(tasks);
-        let Some(page) = &mut self.page else { return };
-        for ((request, inline, module), response) in queue.into_iter().zip(responses) {
+        for n in failed {
+            self.dispatch(Some(n), "error", false);
+        }
+        for ((request, inline, module, element), response) in queue.into_iter().zip(responses) {
+            let Some(page) = &mut self.page else { return };
             let url = request.as_ref().map_or_else(|| page.runtime.host.borrow().url.to_string(), |r| r.url.to_string());
             let external = request.as_ref().map(|r| r.url.clone());
             let source = match (request, inline, response) {
@@ -794,6 +974,7 @@ impl Engine {
                 }
                 (Some(r), _, None) => {
                     page.runtime.host.borrow_mut().log("error", format!("failed to load script {}", r.url));
+                    self.dispatch(Some(element), "error", false);
                     continue;
                 }
                 (None, None, _) => continue,
@@ -822,6 +1003,10 @@ impl Engine {
                     page.runtime.host.borrow_mut().doc.remove_attr(n, "data-rz-running");
                 }
             }
+            // Code loaded on demand waits for this.
+            if external.is_some() {
+                self.dispatch(Some(element), "load", false);
+            }
         }
     }
 
@@ -839,7 +1024,7 @@ impl Engine {
                 self.send(Update::Console(console));
             }
             // history.pushState
-            if let (Some(url), None) = (url_changed, &self.pending) {
+            if let (Some(url), None, 0) = (url_changed, &self.pending, self.current) {
                 self.history.truncate(self.position + 1);
                 self.history.push(url);
                 self.position = self.history.len() - 1;
@@ -849,6 +1034,12 @@ impl Engine {
                 return;
             }
             for action in actions {
+                if self.current != 0 {
+                    if let Action::Navigate { url, .. } = action {
+                        self.navigate_frame(url);
+                    }
+                    continue;
+                }
                 match action {
                     Action::Navigate { url, replace } => self.follow(url, !replace),
                     Action::Reload => self.travel(0),
@@ -858,42 +1049,23 @@ impl Engine {
                 }
             }
             if !inserted.is_empty() {
-                self.run_scripts(inserted);
+                self.run_scripts(inserted, true);
             }
         }
     }
 
     fn render(&mut self) {
         self.layout();
-        if !std::mem::take(&mut self.unsent) {
+        // A frame is only laid out; the tab's page draws it.
+        if self.current != 0 || !std::mem::take(&mut self.unsent) {
             return;
         }
         let Some(page) = &self.page else { return };
-        let bitmap = |i: &Decoded, revision| Bitmap { width: i.width, height: i.height, pixels: i.pixels.clone(), revision };
-        let mut images: HashMap<Source, Bitmap> = page.images.iter().map(|(&n, i)| (Source::Node(n), bitmap(i, 0))).collect();
-        images.extend(page.svgs.iter().map(|(&n, (hash, i))| (Source::Node(n), bitmap(i, *hash))));
-        for item in &page.list.items {
-            let Item::Image { source, .. } = item else { continue };
-            if images.contains_key(source) {
-                continue;
-            }
-            let found = match source {
-                Source::Url(url) => page.urls.get(url).map(|i| bitmap(i, 0)),
-                Source::Mask(url, color) => page.urls.get(url).map(|i| bitmap(&i.tinted(*color), 0)),
-                Source::Node(_) => None,
-            };
-            if let Some(found) = found {
-                images.insert(source.clone(), found);
-            }
-        }
-        for (&n, canvas) in &page.runtime.host.borrow().canvases {
-            let mut pixels = canvas.pixmap.data().to_vec();
-            pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-            let (width, height) = (canvas.pixmap.width(), canvas.pixmap.height());
-            images.insert(Source::Node(n), Bitmap { width, height, pixels: Arc::new(pixels), revision: canvas.revision });
-        }
+        let mut images = HashMap::new();
+        page_images(page, &mut images);
+        let items = self.compose(page, &mut images);
         let list = DisplayList {
-            items: page.list.items.clone(),
+            items,
             boxes: page.list.boxes.clone(),
             width: page.list.width,
             height: page.list.height,
@@ -966,7 +1138,7 @@ impl Engine {
         let fonts = shared.fonts.lock().unwrap_or_else(|e| e.into_inner()).take_wanted();
         for font in fonts {
             let urls: Vec<Url> = font.urls.iter().filter_map(|u| Url::parse(u).ok()).filter(|u| host.policy.allows_url("font-src", &base, u, None)).collect();
-            let (fetcher, sender, scope, id, initiator) = (shared.fetcher.clone(), self.sender.clone(), page.scope, font.id, base.clone());
+            let (fetcher, sender, scope, id, initiator, frame) = (host.fetcher.clone(), self.sender.clone(), page.scope, font.id, base.clone(), self.current);
             shared.tokio.spawn(async move {
                 let mut data = None;
                 for url in urls {
@@ -980,7 +1152,7 @@ impl Engine {
                         break;
                     }
                 }
-                let _ = sender.send(Message::Font { scope, id, data });
+                let _ = sender.send(Engine::address(frame, Message::Font { scope, id, data }));
             });
         }
         for image in &page.list.wanted {
@@ -993,26 +1165,26 @@ impl Engine {
             }
             page.requested_urls.insert(image.url.clone());
             let request = Request::get(url, Kind::Passive, Some(base.clone()));
-            let (fetcher, sender, generation, key) = (shared.fetcher.clone(), self.sender.clone(), self.generation, image.url.clone());
+            let (fetcher, sender, generation, key, frame) = (host.fetcher.clone(), self.sender.clone(), self.generation, image.url.clone(), self.current);
             shared.tokio.spawn(async move {
                 let image = match fetcher.fetch(request).await {
                     Ok(res) if res.status.is_success() => tokio::task::spawn_blocking(move || decode(&res.body)).await.ok().flatten(),
                     _ => None,
                 };
-                let _ = sender.send(Message::CssImage { generation, url: key, image });
+                let _ = sender.send(Engine::address(frame, Message::CssImage { generation, url: key, image }));
             });
         }
         for (node, url) in wanted {
             page.requested.insert(node);
             // An image document loads its own URL.
             let request = Request::get(url.clone(), Kind::Passive, (url != base).then(|| base.clone()));
-            let (fetcher, sender, generation) = (shared.fetcher.clone(), self.sender.clone(), self.generation);
+            let (fetcher, sender, generation, frame) = (host.fetcher.clone(), self.sender.clone(), self.generation, self.current);
             shared.tokio.spawn(async move {
                 let image = match fetcher.fetch(request).await {
                     Ok(res) if res.status.is_success() => tokio::task::spawn_blocking(move || decode(&res.body)).await.ok().flatten(),
                     _ => None,
                 };
-                let _ = sender.send(Message::Image { generation, node, image });
+                let _ = sender.send(Engine::address(frame, Message::Image { generation, node, image }));
             });
         }
         true
@@ -1434,3 +1606,30 @@ fn page_title(doc: &Document) -> String {
     doc.find_tag("title").map(|t| doc.text_content(t).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default()
 }
 
+
+/// The bitmaps a page's display list refers to.
+fn page_images(page: &Page, images: &mut HashMap<Source, Bitmap>) {
+        let bitmap = |i: &Decoded, revision| Bitmap { width: i.width, height: i.height, pixels: i.pixels.clone(), revision };
+        images.extend(page.images.iter().map(|(&n, i)| (Source::Node(n), bitmap(i, 0))));
+        images.extend(page.svgs.iter().map(|(&n, (hash, i))| (Source::Node(n), bitmap(i, *hash))));
+        for item in &page.list.items {
+            let Item::Image { source, .. } = item else { continue };
+            if images.contains_key(source) {
+                continue;
+            }
+            let found = match source {
+                Source::Url(url) => page.urls.get(url).map(|i| bitmap(i, 0)),
+                Source::Mask(url, color) => page.urls.get(url).map(|i| bitmap(&i.tinted(*color), 0)),
+                Source::Node(_) | Source::Framed(..) => None,
+            };
+            if let Some(found) = found {
+                images.insert(source.clone(), found);
+            }
+        }
+        for (&n, canvas) in &page.runtime.host.borrow().canvases {
+            let mut pixels = canvas.pixmap.data().to_vec();
+            pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            let (width, height) = (canvas.pixmap.width(), canvas.pixmap.height());
+            images.insert(Source::Node(n), Bitmap { width, height, pixels: Arc::new(pixels), revision: canvas.revision });
+        }
+}

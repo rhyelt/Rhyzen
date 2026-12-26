@@ -10,13 +10,12 @@ struct Sink {
     doc: RefCell<Document>,
     /// html5ever needs the qualified name of every element it created.
     names: RefCell<HashMap<NodeId, QualName>>,
-    templates: RefCell<HashMap<NodeId, NodeId>>,
     mathml_points: RefCell<HashSet<NodeId>>,
 }
 
 impl Sink {
     fn new(doc: Document) -> Self {
-        Sink { doc: RefCell::new(doc), names: Default::default(), templates: Default::default(), mathml_points: Default::default() }
+        Sink { doc: RefCell::new(doc), names: Default::default(), mathml_points: Default::default() }
     }
 }
 
@@ -47,8 +46,7 @@ impl TreeSink for Sink {
         let mut doc = self.doc.borrow_mut();
         let id = doc.create(NodeData::Element(Element { name: (&*name.local).into(), attrs }));
         if flags.template {
-            let content = doc.create(NodeData::Fragment);
-            self.templates.borrow_mut().insert(id, content);
+            doc.template_content(id);
         }
         if flags.mathml_annotation_xml_integration_point {
             self.mathml_points.borrow_mut().insert(id);
@@ -106,7 +104,7 @@ impl TreeSink for Sink {
         doc.append(NodeId::DOCUMENT, n);
     }
     fn get_template_contents(&self, target: &NodeId) -> NodeId {
-        self.templates.borrow()[target]
+        self.doc.borrow_mut().template_content(*target)
     }
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
         let mut doc = self.doc.borrow_mut();
@@ -150,6 +148,8 @@ pub fn parse_fragment_into(doc: &mut Document, target: NodeId, html: &str) {
     let root = doc
         .children(NodeId::DOCUMENT)
         .find(|&c| c.0 >= first_new && doc.tag(c) == Some("html"));
+    // A template's markup belongs to its contents, not to the element.
+    let target = if context == "template" { doc.template_content(target) } else { target };
     while let Some(c) = doc.node(target).first_child {
         doc.detach(c);
     }

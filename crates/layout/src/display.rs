@@ -34,6 +34,8 @@ pub struct Glyph {
 pub enum Source {
     /// An `<img>`, `<canvas>` or inline `<svg>` element.
     Node(NodeId),
+    /// An element of a frame: the frame's number, then the element's.
+    Framed(u32, NodeId),
     /// A CSS `url()`.
     Url(Arc<str>),
     /// The alpha channel of a CSS `url()`, filled with one colour (`mask-image`).
@@ -67,12 +69,14 @@ pub enum Item {
     /// `PopClip`. Hit testing ignores it.
     PushTransform { rect: Rect, matrix: [f32; 4] },
     PopClip,
+    /// Where an `<iframe>` shows its page; the browser fills it in.
+    Frame { rect: Rect, node: NodeId },
 }
 
 impl Item {
-    pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
+    pub fn translate(&mut self, dx: f32, dy: f32) {
         match self {
-            Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Shadow { rect, .. } | Item::Gradient { rect, .. } | Item::Text { rect, .. } | Item::PushClip { rect, .. } | Item::PushTransform { rect, .. } => {
+            Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Shadow { rect, .. } | Item::Gradient { rect, .. } | Item::Text { rect, .. } | Item::PushClip { rect, .. } | Item::PushTransform { rect, .. } | Item::Frame { rect, .. } => {
                 rect.translate(dx, dy)
             }
             Item::Image { rect, area, .. } => {

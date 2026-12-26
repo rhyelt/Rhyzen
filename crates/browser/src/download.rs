@@ -8,6 +8,18 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
+/// Where the HTTP cache lives.
+pub fn cache_dir() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+    } else if cfg!(target_os = "macos") {
+        home_dir()?.join("Library/Caches")
+    } else {
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| Some(home_dir()?.join(".cache")))?
+    };
+    Some(base.join("rhyzen"))
+}
+
 /// A bare file name with nothing that could escape the directory, hide the
 /// file or be a reserved device name.
 pub fn safe_name(raw: &str) -> String {

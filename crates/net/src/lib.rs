@@ -23,7 +23,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 pub use url::{Origin, Url};
 
-pub const USER_AGENT: &str = concat!("Mozilla/5.0 (compatible; Rhyzen/", env!("CARGO_PKG_VERSION"), ")");
+/// Rhyzen says who it is: it does not claim to be another browser. The leading
+/// `Mozilla/5.0 (platform)` is the form sites expect from any browser.
+pub const USER_AGENT: &str = if cfg!(windows) {
+    concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Rhyzen/", env!("CARGO_PKG_VERSION"))
+} else if cfg!(target_os = "macos") {
+    concat!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Rhyzen/", env!("CARGO_PKG_VERSION"))
+} else {
+    concat!("Mozilla/5.0 (X11; Linux x86_64) Rhyzen/", env!("CARGO_PKG_VERSION"))
+};
 const MAX_BODY: usize = 64 << 20;
 const MAX_REDIRECTS: usize = 20;
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +41,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub enum Kind {
     /// Top-level document load.
     Navigation,
+    /// The document of an `<iframe>`.
+    Frame,
     /// Scripts and stylesheets: executed or interpreted with page authority.
     Active,
     /// Images and other passive content.
@@ -142,6 +152,10 @@ pub struct Fetcher {
     cookies: cookies::Jar,
     cache: Arc<Mutex<cache::Cache>>,
     hsts: Arc<Mutex<HashSet<String>>>,
+    /// The page at the top, when this fetcher serves a frame or its workers.
+    embedder: Option<Url>,
+    /// A sandboxed frame: its origin matches nothing, its own included.
+    opaque: bool,
 }
 
 impl Default for Fetcher {
@@ -169,16 +183,36 @@ impl Fetcher {
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(60))
             .build(https);
-        Fetcher { client, cookies: Default::default(), cache: Default::default(), hsts: Default::default() }
+        Fetcher { client, cookies: Default::default(), cache: Default::default(), hsts: Default::default(), embedder: None, opaque: false }
+    }
+
+    /// Keep the HTTP cache in `dir`, so that it survives restarts.
+    pub fn persist_cache(&self, dir: std::path::PathBuf) {
+        self.cache.lock().unwrap().persist(dir);
+    }
+
+    /// The fetcher for a frame shown inside the page at `top`. Requests to
+    /// other sites carry no cookies; an `opaque` frame gets none at all.
+    pub fn embedded(&self, top: Url, opaque: bool) -> Fetcher {
+        Fetcher { embedder: Some(top), opaque: opaque || self.opaque, ..self.clone() }
+    }
+
+    fn third_party(&self, url: &Url) -> bool {
+        self.opaque || self.embedder.as_ref().is_some_and(|top| !same_site(top, url))
     }
 
     /// `document.cookie` getter: non-HttpOnly cookies only.
     pub fn script_cookies(&self, url: &Url) -> String {
+        if self.third_party(url) {
+            return String::new();
+        }
         self.cookies.for_script(url)
     }
     /// `document.cookie` setter.
     pub fn set_script_cookie(&self, url: &Url, cookie: &str) {
-        self.cookies.set_from_script(url, cookie);
+        if !self.third_party(url) {
+            self.cookies.set_from_script(url, cookie);
+        }
     }
 
     pub async fn fetch(&self, request: Request) -> Result<Response, Error> {
@@ -196,7 +230,7 @@ impl Fetcher {
                 return Err(Error::Blocked("local network access from a public site"));
             }
             "data" if kind == Kind::Navigation => return Err(Error::Blocked("page-initiated navigation to data: URL")),
-            "http" if from.scheme() == "https" && matches!(kind, Kind::Active | Kind::Fetch | Kind::Font) => {
+            "http" if from.scheme() == "https" && matches!(kind, Kind::Frame | Kind::Active | Kind::Fetch | Kind::Font) => {
                 return Err(Error::Blocked("mixed content"));
             }
             _ => {}
@@ -223,8 +257,8 @@ impl Fetcher {
                 }
                 s => return Err(Error::UnsupportedScheme(s.to_owned())),
             }
-            crossed |= matches!(req.kind, Kind::Fetch | Kind::Font) && req.initiator.as_ref().is_some_and(|i| i.origin() != req.url.origin());
-            let origin = req.initiator.as_ref().map(|i| i.origin().ascii_serialization());
+            crossed |= matches!(req.kind, Kind::Fetch | Kind::Font) && req.initiator.as_ref().is_some_and(|i| self.opaque || i.origin() != req.url.origin());
+            let origin = req.initiator.as_ref().map(|i| if self.opaque { "null".to_owned() } else { i.origin().ascii_serialization() });
             if crossed && needs_preflight(&req) {
                 self.preflight(&req, origin.as_deref().unwrap_or("null")).await?;
             }
@@ -232,10 +266,11 @@ impl Fetcher {
             // Third-party requests carry no cookies; cross-site form posts
             // don't either (CSRF).
             let cross_site = req.initiator.as_ref().is_some_and(|i| !same_site(i, &req.url));
-            let credentials = !crossed && !(cross_site && (req.kind != Kind::Navigation || req.method != Method::GET));
+            let credentials = !crossed && !self.third_party(&req.url) && !(cross_site && (req.kind != Kind::Navigation || req.method != Method::GET));
 
             let cacheable = req.method == Method::GET && !crossed && !req.headers.contains_key(header::AUTHORIZATION);
-            let key = cacheable.then(|| format!("{} {}", site_key(&req), req.url));
+            let embedder = self.embedder.as_ref().map(|top| format!("{}://{} ", top.scheme(), top.host_str().unwrap_or(""))).unwrap_or_default();
+            let key = cacheable.then(|| format!("{embedder}{} {}", site_key(&req), req.url));
             let mut stale = None;
             if let Some(key) = &key {
                 match self.cache.lock().unwrap().get(key) {
@@ -249,6 +284,28 @@ impl Fetcher {
             headers.entry(header::USER_AGENT).or_insert(HeaderValue::from_static(USER_AGENT));
             headers.entry(header::ACCEPT).or_insert(HeaderValue::from_static("text/html,application/xhtml+xml,*/*;q=0.8"));
             headers.entry(header::ACCEPT_LANGUAGE).or_insert(HeaderValue::from_static("en-US,en;q=0.8"));
+            if req.url.scheme() == "https" {
+                let site = match &req.initiator {
+                    None => "none",
+                    Some(i) if i.origin() == req.url.origin() => "same-origin",
+                    Some(i) if same_site(i, &req.url) => "same-site",
+                    Some(_) => "cross-site",
+                };
+                let (mode, dest) = match req.kind {
+                    Kind::Navigation => ("navigate", "document"),
+                    Kind::Frame => ("navigate", "iframe"),
+                    Kind::Active => ("no-cors", "empty"),
+                    Kind::Passive => ("no-cors", "image"),
+                    Kind::Fetch => ("cors", "empty"),
+                    Kind::Font => ("cors", "font"),
+                };
+                for (name, value) in [("sec-fetch-site", site), ("sec-fetch-mode", mode), ("sec-fetch-dest", dest)] {
+                    headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+                }
+                if matches!(req.kind, Kind::Navigation | Kind::Frame) {
+                    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
+                }
+            }
             headers.insert(HeaderName::from_static("sec-gpc"), HeaderValue::from_static("1"));
             headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
             headers.remove(header::COOKIE);
@@ -531,11 +588,24 @@ async fn file_url(url: Url) -> Result<Response, Error> {
 /// HTTP types used in this crate's public interface.
 pub mod hyper_types {
     pub use hyper::Method;
+    pub use hyper::StatusCode;
     pub use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 }
 
 #[cfg(test)]
 mod hardening_tests {
+    #[test]
+    fn frames_of_other_sites_see_no_cookies() {
+        let fetcher = super::Fetcher::new();
+        let url = super::Url::parse("https://ads.example/x").unwrap();
+        fetcher.set_script_cookie(&url, "id=1");
+        let top = super::Url::parse("https://news.test/").unwrap();
+        assert_eq!(fetcher.script_cookies(&url), "id=1");
+        assert_eq!(fetcher.embedded(top, false).script_cookies(&url), "");
+        assert_eq!(fetcher.embedded(url.clone(), false).script_cookies(&url), "id=1");
+        assert_eq!(fetcher.embedded(url.clone(), true).script_cookies(&url), "");
+    }
+
     use super::*;
 
     fn url(s: &str) -> Url {

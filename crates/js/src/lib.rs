@@ -4,10 +4,12 @@
 //! native function whose operations are implemented in `ops.rs`. The function
 //! is removed from the global object before any page script runs.
 
+mod agents;
 mod canvas;
 mod modules;
 mod ops;
 
+pub use agents::{Letter, Router};
 pub use canvas::Canvas;
 
 use boa_engine::builtins::promise::PromiseState;
@@ -32,6 +34,8 @@ pub type Storage = Arc<Mutex<BTreeMap<String, String>>>;
 pub enum Completion {
     Fetch { id: u32, result: Result<rz_net::Response, rz_net::Error> },
     Socket { id: u32, event: ws::Incoming },
+    /// From another frame or a worker.
+    Letter(Letter),
 }
 
 pub type Completions = Arc<dyn Fn(Completion) + Send + Sync>;
@@ -49,11 +53,31 @@ pub enum Action {
 
 /// State shared between the browser and the running scripts.
 pub struct Host {
+    /// Carries messages between this context and the others of its tab.
+    pub router: Router,
+    /// This context's number; assigned when its engine starts, if still 0.
+    pub id: u32,
+    /// A sandboxed frame or its worker, whose origin matches nothing.
+    pub opaque: bool,
+    /// A worker that has asked to stop.
+    pub(crate) closed: bool,
+    /// The context numbers of this document's `<iframe>` elements.
+    pub frames: HashMap<NodeId, u32>,
+    /// The text behind each `blob:` address this document made.
+    pub blobs: HashMap<String, String>,
+    /// Second windows made for empty frames.
+    pub(crate) blank_windows: u32,
+    pub(crate) workers: Vec<u32>,
     pub doc: Document,
     pub url: Url,
     pub fetcher: Fetcher,
     pub policy: Policy,
     pub local_storage: Storage,
+    /// Script elements that came from `innerHTML`: they never run.
+    pub inert: std::collections::HashSet<NodeId>,
+    /// Script elements written by `document.write`: they run, but count as
+    /// markup, not as loaded by a trusted script.
+    pub written: std::collections::HashSet<NodeId>,
     pub session_storage: Storage,
     pub viewport: (f32, f32),
     /// Border boxes from the last layout.
@@ -101,6 +125,14 @@ impl Host {
 
     pub fn new(doc: Document, url: Url, fetcher: Fetcher, tokio: tokio::runtime::Handle, completions: Completions) -> Host {
         Host {
+            router: Router::default(),
+            id: 0,
+            opaque: false,
+            closed: false,
+            frames: HashMap::new(),
+            blobs: HashMap::new(),
+            blank_windows: 0,
+            workers: Vec::new(),
             doc,
             url,
             fetcher,
@@ -108,6 +140,8 @@ impl Host {
             completions,
             policy: Policy::default(),
             local_storage: Default::default(),
+            inert: Default::default(),
+            written: Default::default(),
             session_storage: Default::default(),
             viewport: (1024.0, 768.0),
             rects: HashMap::new(),
@@ -125,6 +159,16 @@ impl Host {
         }
     }
 
+    /// The origin other contexts see.
+    pub fn origin(&self) -> String {
+        if self.opaque { "null".to_owned() } else { self.url.origin().ascii_serialization() }
+    }
+
+    /// The context number for an `<iframe>` element.
+    pub fn frame_id(&mut self, element: NodeId) -> u32 {
+        *self.frames.entry(element).or_insert_with(|| self.router.allocate())
+    }
+
     pub fn log(&mut self, level: &str, message: impl Into<String>) {
         let mut message = message.into();
         if message.len() > 4096 {
@@ -139,6 +183,23 @@ impl Host {
         }
         self.console.push((level.to_owned(), message));
     }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        for &worker in &self.workers {
+            self.router.send(worker, Letter::Terminate);
+        }
+        if self.id != 0 {
+            self.router.remove(self.id);
+        }
+    }
+}
+
+/// Give the current realm its web APIs; returns the entry points.
+pub(crate) fn install(context: &mut Context) -> JsResult<JsValue> {
+    context.register_global_builtin_callable(js_string!("__rz"), 1, NativeFunction::from_fn_ptr(ops::call))?;
+    context.eval(Source::from_bytes(&include_str!("prelude.js").replacen("/*WEBAPI*/", include_str!("webapi.js"), 1)))
 }
 
 pub(crate) type Shared = Rc<RefCell<Host>>;
@@ -163,14 +224,22 @@ pub struct Runtime {
     context: Context,
     entry: JsObject,
     pub host: Shared,
+    loader: Rc<modules::Loader>,
 }
 
 impl Runtime {
     pub fn new(host: Host) -> Result<Runtime, String> {
+        let mut host = host;
+        if host.id == 0 {
+            host.id = host.router.allocate();
+        }
+        let completions = host.completions.clone();
+        host.router.register(host.id, Arc::new(move |letter| completions(Completion::Letter(letter))));
         let host = Rc::new(RefCell::new(host));
+        let loader = Rc::new(modules::Loader::new(host.clone()));
         let mut context = ContextBuilder::new()
             .host_hooks(Rc::new(Hooks(host.clone())))
-            .module_loader(Rc::new(modules::Loader::new(host.clone())))
+            .module_loader(loader.clone())
             .build().map_err(|e| e.to_string())?;
         let limits = context.runtime_limits_mut();
         limits.set_loop_iteration_limit(20_000_000);
@@ -178,16 +247,12 @@ impl Runtime {
         // The default of 10 Ki values is too small for large UI libraries.
         limits.set_stack_size_limit(256 * 1024);
         context.insert_data(HostData(host.clone()));
-        context
-            .register_global_builtin_callable(js_string!("__rz"), 1, NativeFunction::from_fn_ptr(ops::call))
-            .map_err(|e| e.to_string())?;
-        let entry = context
-            .eval(Source::from_bytes(&include_str!("prelude.js").replacen("/*WEBAPI*/", include_str!("webapi.js"), 1)))
+        let entry = install(&mut context)
             .map_err(|e| format!("prelude: {e}"))?
             .as_object()
             .ok_or("prelude returned no entry points")?
             .clone();
-        Ok(Runtime { context, entry, host })
+        Ok(Runtime { context, entry, host, loader })
     }
 
     /// Run a closure on the engine, then drain the microtask queue. A panic in
@@ -225,6 +290,40 @@ impl Runtime {
         })
     }
 
+    /// Tell the scripts that they are in a frame.
+    pub fn set_frame(&mut self, parent: u32, top: u32) {
+        self.entry("frame", &[parent.into(), top.into()]);
+    }
+
+    pub(crate) fn become_worker(&mut self, owner: u32, name: &str) {
+        self.entry("worker", &[owner.into(), JsString::from(name).into()]);
+    }
+
+    fn numbers(&mut self, values: Vec<u64>) -> JsValue {
+        JsArray::from_iter(values.into_iter().map(|v| JsValue::from(v as f64)), &mut self.context).into()
+    }
+
+    fn receive(&mut self, letter: Letter) {
+        match letter {
+            Letter::Message { data, origin, target_origin, source, ports } => {
+                if target_origin != "*" && target_origin != self.host.borrow().origin() {
+                    return;
+                }
+                let ports = self.numbers(ports);
+                self.entry("letter", &[source.into(), JsString::from(data).into(), JsString::from(origin).into(), ports]);
+            }
+            Letter::Port { port, data, ports } => {
+                let ports = self.numbers(ports);
+                self.entry("port", &[JsValue::from(port as f64), JsString::from(data).into(), ports]);
+            }
+            Letter::Log { level, message } => self.host.borrow_mut().log(&level, message),
+            Letter::Failed { worker } => {
+                self.entry("workerFailed", &[worker.into()]);
+            }
+            Letter::Terminate => self.host.borrow_mut().closed = true,
+        }
+    }
+
     pub fn run_script(&mut self, source: &str) {
         self.guarded(|cx| cx.eval(Source::from_bytes(source)));
     }
@@ -247,6 +346,7 @@ impl Runtime {
     /// Load, link and run a module script found at `url`.
     pub fn run_module(&mut self, source: &str, url: &str) {
         let mut promise = None;
+        self.loader.prefetch(url, source);
         self.guarded(|cx| {
             promise = Some(modules::parse(source, url, cx)?.load_link_evaluate(cx));
             Ok(JsValue::undefined())
@@ -291,6 +391,7 @@ impl Runtime {
     /// Deliver a network result to the page.
     pub fn complete(&mut self, completion: Completion) {
         match completion {
+            Completion::Letter(letter) => self.receive(letter),
             Completion::Fetch { id, result } => {
                 {
                     let mut host = self.host.borrow_mut();

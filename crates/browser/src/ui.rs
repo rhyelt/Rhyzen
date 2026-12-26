@@ -162,7 +162,14 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         }
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    let phase = move |name: &str| {
+        if std::env::var_os("RHYZEN_TIMING").is_some() {
+            eprintln!("startup {name} {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
     let fonts = Arc::new(Mutex::new(Fonts::system()?));
+    phase("fonts");
     // A screenshot run must not touch the user's profile.
     let store = profile_path().filter(|_| screenshot.is_none()).and_then(|p| match Store::open(&p) {
         Ok(s) => Some(s),
@@ -177,11 +184,14 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         viewport: egui::ViewportBuilder::default().with_title("Rhyzen").with_app_id("rhyzen").with_inner_size([1100.0, 760.0]),
         ..Default::default()
     };
+    phase("store");
     eframe::run_native(
         "rhyzen",
         options,
         Box::new(move |cc| {
+            phase("window");
             let painter = Painter::new(cc, fonts)?;
+            phase("renderer");
             let mut app = App {
                 shared,
                 painter,
@@ -199,6 +209,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             };
             let url = start.or_else(|| parse_address("about:newtab")).ok_or("bad start URL")?;
             app.open(&cc.egui_ctx, url);
+            phase("first tab");
             Ok(Box::new(app))
         }),
     )

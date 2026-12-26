@@ -105,6 +105,76 @@ fn sunk(pixels: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The average colour of the part of a background tile that shows, if that
+/// part is a plain pale surface such as a button gradient. `area` and `tile`
+/// are in page pixels, `from` is where one copy of the tile starts.
+fn pale_surface(bitmap: &Bitmap, from: (f32, f32), tile: (f32, f32), area: Rect) -> Option<rz_css::Color> {
+    let (width, height) = (bitmap.width as usize, bitmap.height as usize);
+    let (mut sum, mut pale) = ([0u32; 3], 0u32);
+    const STEPS: u32 = 16;
+    for i in 0..STEPS {
+        for j in 0..STEPS {
+            let at = |start: f32, len: f32, origin: f32, step: f32, k: u32, size: usize| {
+                let point = start + len * (k as f32 + 0.5) / STEPS as f32;
+                (((point - origin).rem_euclid(step) / step * size as f32) as usize).min(size.saturating_sub(1))
+            };
+            let x = at(area.x, area.w, from.0, tile.0, i, width);
+            let y = at(area.y, area.h, from.1, tile.1, j, height);
+            let p = bitmap.pixels.get((y * width + x) * 4..(y * width + x) * 4 + 4)?;
+            let (low, high) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+            if p[3] == 255 && low >= 200 && high - low <= 24 {
+                pale += 1;
+                for c in 0..3 {
+                    sum[c] += u32::from(p[c]);
+                }
+            }
+        }
+    }
+    if pale * 10 < STEPS * STEPS * 9 {
+        return None;
+    }
+    let mean = |c: usize| (sum[c] / pale) as u8;
+    Some(rz_css::Color { r: mean(2), g: mean(1), b: mean(0), a: 255 })
+}
+
+/// For a flat logo on an opaque white ground, a copy with the ground removed,
+/// so that it does not sit in a white box on a darkened page. Photographs and
+/// pictures with many colours are left alone. Pixels are premultiplied BGRA.
+fn unboxed(pixels: &[u8], width: usize) -> Option<Vec<u8>> {
+    let total = pixels.len() / 4;
+    if width == 0 || total < 4000 {
+        return None;
+    }
+    let white = |p: &[u8]| p[3] == 255 && p[0].min(p[1]).min(p[2]) >= 250;
+    let height = total / width;
+    let edge = |i: usize| i < width || i >= total - width || i % width == 0 || i % width == width - 1;
+    let border = 2 * (width + height);
+    let white_border = pixels.chunks_exact(4).enumerate().filter(|(i, p)| edge(*i) && white(p)).count();
+    let ground = pixels.chunks_exact(4).filter(|p| white(p)).count();
+    if white_border * 100 < border.saturating_sub(4) * 75 || ground * 2 < total {
+        return None;
+    }
+    let colours: std::collections::HashSet<_> = pixels.chunks_exact(4).map(|p| (p[0] >> 5, p[1] >> 5, p[2] >> 5)).collect();
+    if colours.len() > 48 {
+        return None;
+    }
+    let mut out = pixels.to_vec();
+    for p in out.chunks_exact_mut(4) {
+        let low = p[0].min(p[1]).min(p[2]);
+        if white(p) {
+            p.fill(0);
+        } else if low > 200 {
+            // A soft edge: take the white out of it.
+            let alpha = 255 - low;
+            for c in 0..3 {
+                p[c] -= low;
+            }
+            p[3] = alpha;
+        }
+    }
+    Some(out)
+}
+
 /// For a logo or icon drawn in dark ink on a transparent ground, a copy with
 /// that ink made light. `None` for other images, photographs included.
 /// Pixels are premultiplied BGRA.
@@ -217,7 +287,10 @@ impl Painter {
             let key = self.api.generate_image_key();
             let size = DeviceIntSize::new(bitmap.width as i32, bitmap.height as i32);
             let descriptor = ImageDescriptor::new(size.width, size.height, ImageFormat::BGRA8, ImageDescriptorFlags::empty());
-            let adapted = inverting.then(|| sunk(&bitmap.pixels)).flatten().or_else(|| dark.then(|| lifted(&bitmap.pixels)).flatten());
+            let adapted = inverting
+                .then(|| sunk(&bitmap.pixels).or_else(|| unboxed(&bitmap.pixels, bitmap.width as usize)))
+                .flatten()
+                .or_else(|| dark.then(|| lifted(&bitmap.pixels)).flatten());
             let pixels = adapted.map_or_else(|| bitmap.pixels.clone(), Arc::new);
             txn.add_image(key, descriptor, ImageData::Raw(pixels), None);
             self.images.insert(node.clone(), (key, revision));
@@ -391,6 +464,12 @@ impl Painter {
                             let back = |at: f32, from: f32, step: f32| at - ((at - from) / step).ceil().max(0.0) * step;
                             let x = back(rect.x, area.x, w);
                             let y = back(rect.y, area.y, h);
+                            // A pale gradient under darkened text would hide it.
+                            let surface = DARKEN.load(std::sync::atomic::Ordering::Relaxed).then(|| images.get(source)).flatten().and_then(|b| pale_surface(b, (x, y), (w, h), *area));
+                            if let Some(surface) = surface {
+                                builder.push_rect(&common(clip, chain), clip, color(surface));
+                                continue;
+                            }
                             let whole = to_device(Rect { x, y, w: area.x + area.w - x, h: area.y + area.h - y });
                             builder.push_repeating_image(
                                 &common(clip, chain),
@@ -426,6 +505,7 @@ impl Painter {
                     clips.push(chain);
                     frames.push(Some(parent));
                 }
+                Item::Frame { .. } => {}
                 Item::PopClip => {
                     if let Some(entry) = frames.pop() {
                         clips.pop();
@@ -505,6 +585,23 @@ unsafe fn allocate(gl: &glow::Context, fbo: glow::Framebuffer, texture: glow::Te
 
 #[cfg(test)]
 mod tests {
+    use super::unboxed;
+
+    #[test]
+    fn a_flat_logo_loses_its_white_box() {
+        let (white, blue) = ([255u8; 4], [244u8, 133, 66, 255]);
+        let mut logo = vec![white; 100 * 100];
+        logo[50 * 100 + 50] = blue;
+        let out = unboxed(&logo.concat(), 100).unwrap();
+        assert_eq!(out[3], 0);
+        assert_eq!(out[(50 * 100 + 50) * 4..][..4], blue);
+        // A photograph has many colours.
+        for (i, p) in logo.iter_mut().enumerate().filter(|(i, _)| (2000..6000).contains(i)) {
+            *p = [(i % 251) as u8, (i % 83 * 3) as u8, (i / 40) as u8, 255];
+        }
+        assert!(unboxed(&logo.concat(), 100).is_none());
+    }
+
     use super::lifted;
 
     #[test]

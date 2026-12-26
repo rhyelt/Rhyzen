@@ -158,6 +158,7 @@ impl<'a> Cx<'a, '_> {
                 }
             }
             Some("svg") => {}
+            Some("iframe") => self.emit(Item::Frame { rect: r, node: dom }),
             Some("input") => {
                 let ty = doc.attr(dom, "type").unwrap_or("text");
                 if matches!(ty, "checkbox" | "radio") {

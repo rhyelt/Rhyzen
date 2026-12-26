@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 /// only from the system. Returns what was achieved, for the log.
 #[cfg(target_os = "linux")]
 pub fn restrict(extra: Option<&Path>) -> Result<&'static str, String> {
-    use landlock::{ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus};
+    use landlock::{ABI, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus};
     let abi = ABI::V5;
     let home = crate::download::home_dir().ok_or("no home directory")?;
     let data = std::env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
     let mut writable: Vec<PathBuf> = vec![data.join("rhyzen"), home.join("Downloads"), home.join(".cache"), "/tmp".into(), "/dev".into(), "/proc/self".into()];
     writable.extend(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
     writable.extend(extra.map(Path::to_owned));
+    writable.extend(std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from));
     for dir in &writable[..2] {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }

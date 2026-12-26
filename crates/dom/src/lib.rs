@@ -59,11 +59,13 @@ pub struct Document {
     nodes: Vec<Node>,
     /// Bumped on every mutation; consumers use it to skip restyle and relayout.
     pub revision: u64,
+    /// The contents of each `<template>`: a fragment outside the tree.
+    templates: std::collections::HashMap<NodeId, NodeId>,
 }
 
 impl Default for Document {
     fn default() -> Self {
-        let mut d = Document { nodes: Vec::with_capacity(256), revision: 0 };
+        let mut d = Document { nodes: Vec::with_capacity(256), revision: 0, templates: Default::default() };
         d.create(NodeData::Document);
         d
     }
@@ -88,6 +90,16 @@ impl Document {
         self.nodes.push(Node { data, parent: None, first_child: None, last_child: None, prev: None, next: None });
         id
     }
+    /// The fragment holding a template's contents, made on first use.
+    pub fn template_content(&mut self, template: NodeId) -> NodeId {
+        if let Some(&content) = self.templates.get(&template) {
+            return content;
+        }
+        let content = self.create(NodeData::Fragment);
+        self.templates.insert(template, content);
+        content
+    }
+
     pub fn create_element(&mut self, name: &str) -> NodeId {
         self.create(NodeData::Element(Element { name: name.to_ascii_lowercase().into(), attrs: Vec::new() }))
     }
@@ -258,6 +270,7 @@ impl Document {
 
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut s = String::new();
+        let id = self.templates.get(&id).copied().unwrap_or(id);
         for c in self.children(id) {
             self.serialize(c, &mut s);
         }
@@ -304,7 +317,8 @@ impl Document {
                 }
                 out.push('>');
                 if !matches!(&*e.name, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr") {
-                    for c in self.children(id) {
+                    let inside = self.templates.get(&id).copied().unwrap_or(id);
+                    for c in self.children(inside) {
                         self.serialize(c, out);
                     }
                     out.push_str("</");
@@ -328,6 +342,12 @@ mod tests {
         assert!(d.element(p).unwrap().has_class("y"));
         assert_eq!(d.text_content(p), "hi there");
         assert_eq!(d.inner_html(p), "hi <b>there</b>");
+        let mut d = parse_html("<template id=t><i>in</i></template>");
+        let t = d.element_by_id("t").unwrap();
+        assert_eq!(d.inner_html(t), "<i>in</i>");
+        assert!(d.children(t).next().is_none());
+        parse_fragment_into(&mut d, t, "<td>cell</td>");
+        assert_eq!(d.inner_html(t), "<td>cell</td>");
         assert!(d.body().is_some());
     }
 

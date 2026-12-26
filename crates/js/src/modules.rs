@@ -13,10 +13,29 @@ use std::rc::Rc;
 
 const MAX_MODULES: usize = 512;
 
+type Download = tokio::task::JoinHandle<Result<rz_net::Response, rz_net::Error>>;
+
+/// The script files a module imports statically, found by a quick scan. A
+/// string that merely looks like one costs a request and nothing more.
+fn imports(source: &str) -> impl Iterator<Item = &str> {
+    ["from", "import"].into_iter().flat_map(move |word| {
+        source.match_indices(word).filter_map(move |(at, _)| {
+            let rest = source[at + word.len()..].trim_start();
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let rest = &rest[1..];
+            let name = &rest[..rest.find(quote)?];
+            let path = name.split(['?', '#']).next()?;
+            (name.len() < 500 && (path.ends_with(".js") || path.ends_with(".mjs"))).then_some(name)
+        })
+    })
+}
+
 pub(crate) struct Loader {
     host: Shared,
     /// The same URL must give the same module.
     loaded: RefCell<HashMap<String, Module>>,
+    /// Imports already being downloaded.
+    ahead: RefCell<HashMap<String, Download>>,
 }
 
 fn failed(message: impl Into<String>) -> boa_engine::JsError {
@@ -29,7 +48,30 @@ pub(crate) fn parse(source: &str, url: &str, context: &mut Context) -> JsResult<
 
 impl Loader {
     pub fn new(host: Shared) -> Loader {
-        Loader { host, loaded: Default::default() }
+        Loader { host, loaded: Default::default(), ahead: Default::default() }
+    }
+
+    /// Start downloading what the module at `url` imports, all at once. The
+    /// linker asks for them one at a time.
+    pub fn prefetch(&self, url: &str, source: &str) {
+        let Ok(base) = Url::parse(url) else { return };
+        let host = self.host.borrow();
+        let mut ahead = self.ahead.borrow_mut();
+        for specifier in imports(source) {
+            let relative = ["./", "../", "/"].iter().any(|p| specifier.starts_with(p));
+            let target = host.mapped(specifier).or_else(|| if relative { base.join(specifier).ok() } else { Url::parse(specifier).ok() });
+            let Some(target) = target else { continue };
+            let key = target.to_string();
+            if ahead.len() + self.loaded.borrow().len() >= MAX_MODULES {
+                break;
+            }
+            if ahead.contains_key(&key) || self.loaded.borrow().contains_key(&key) || !host.policy.allows_loaded_script(&host.url, &target, None) {
+                continue;
+            }
+            let fetcher = host.fetcher.clone();
+            let request = Request::get(target, Kind::Fetch, Some(host.url.clone()));
+            ahead.insert(key, host.tokio.spawn(async move { fetcher.fetch(request).await }));
+        }
     }
 
     /// The URL an import names and its source, subject to the page's policy.
@@ -45,16 +87,23 @@ impl Loader {
         if self.loaded.borrow().len() >= MAX_MODULES {
             return Err(failed("too many modules"));
         }
-        if !host.policy.allows_url("script-src", &host.url, &url, None) {
+        if !host.policy.allows_loaded_script(&host.url, &url, None) {
             return Err(failed(format!("module blocked: {url}")));
         }
-        let request = Request::get(url.clone(), Kind::Fetch, Some(host.url.clone()));
-        let fetched = host.tokio.block_on(host.fetcher.fetch(request));
+        let started = self.ahead.borrow_mut().remove(url.as_str());
+        let fetched = match started {
+            Some(task) => host.tokio.block_on(task).unwrap_or(Err(rz_net::Error::Network("download failed".into()))),
+            None => host.tokio.block_on(host.fetcher.fetch(Request::get(url.clone(), Kind::Fetch, Some(host.url.clone())))),
+        };
         let response = fetched.ok().filter(|r| r.status.is_success()).ok_or_else(|| failed(format!("failed to load module {url}")))?;
         if url.scheme() != "file" && !response.content_type().contains("javascript") {
             return Err(failed(format!("not a script MIME type: {url}")));
         }
-        Ok((url, Some(response.text())))
+        let text = response.text();
+        let at = url.to_string();
+        drop(host);
+        self.prefetch(&at, &text);
+        Ok((url, Some(text)))
     }
 }
 
@@ -74,5 +123,16 @@ impl ModuleLoader for Loader {
             // A fresh object: defining a property on it cannot fail.
             let _ = meta.set(js_string!("url"), JsValue::from(JsString::from(url)), false, context);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn static_imports_are_found() {
+        let source = r#"import{a}from"./a.js";import "./b.mjs";export*from'../c.js?v=1';const s="from";import("./lazy.js")"#;
+        let mut found: Vec<_> = super::imports(source).collect();
+        found.sort_unstable();
+        assert_eq!(found, ["../c.js?v=1", "./a.js", "./b.mjs"]);
     }
 }

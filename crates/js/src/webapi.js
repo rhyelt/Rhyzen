@@ -177,19 +177,191 @@ Event.prototype.initEvent = Event.prototype.initCustomEvent = function (type, bu
   Object.assign(this, { type: String(type), bubbles: !!bubbles, cancelable: !!cancelable, detail });
 };
 g.reportError = report;
-g.postMessage = (data) => { setTimeout(() => g.dispatchEvent(new g.MessageEvent("message", { data, origin: g.location.origin, source: g })), 0); };
+// ---- messages between windows, frames and workers ----
+// A value travels as JSON with a tag on everything that is not plain.
+const cloneError = (what) => new g.DOMException(what + " cannot be cloned", "DataCloneError");
+const encode = (value, ports) => {
+  const seen = new Map();
+  const enc = (v, depth) => {
+    if (v === null || typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v) && !Object.is(v, -0))) return v;
+    if (v === undefined) return { $: "u" };
+    if (typeof v === "number") return { $: "n", v: Object.is(v, -0) ? "-0" : String(v) };
+    if (typeof v === "bigint") return { $: "b", v: String(v) };
+    if (typeof v !== "object" || depth > 200) throw cloneError(typeof v);
+    if (seen.has(v)) return { $: "r", i: seen.get(v) };
+    if (v instanceof MessagePort) {
+      const k = ports.indexOf(v);
+      if (k < 0) throw cloneError("a port that is not transferred");
+      return { $: "p", k };
+    }
+    if (v instanceof Node) throw cloneError("a node");
+    seen.set(v, seen.size);
+    const all = (list) => list.map((x) => enc(x, depth + 1));
+    if (v instanceof Date) return { $: "d", v: v.getTime() };
+    if (v instanceof RegExp) return { $: "x", s: v.source, f: v.flags };
+    if (v instanceof ArrayBuffer) return { $: "a", v: Array.from(new Uint8Array(v)) };
+    if (ArrayBuffer.isView(v)) return { $: "t", c: v.constructor.name, v: Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) };
+    if (v instanceof Map) return { $: "m", v: [...v].map((e) => all(e)) };
+    if (v instanceof Set) return { $: "s", v: all([...v]) };
+    if (v instanceof g.Blob) return { $: "B", t: v.type, v: v._text };
+    if (v instanceof Error) return { $: "e", n: v.name, m: v.message };
+    if (Array.isArray(v)) return { $: "A", v: all(v) };
+    return { $: "o", v: Object.keys(v).map((k) => [k, enc(v[k], depth + 1)]) };
+  };
+  return JSON.stringify(enc(value, 0));
+};
+const decode = (text, ports) => {
+  const refs = [];
+  const dec = (e) => {
+    if (e === null || typeof e !== "object") return e;
+    if (e.$ === "u") return undefined;
+    if (e.$ === "n") return Number(e.v);
+    if (e.$ === "b") return BigInt(e.v);
+    if (e.$ === "r") return refs[e.i];
+    if (e.$ === "p") return ports[e.k];
+    const at = refs.push(null) - 1;
+    const keep = (v) => (refs[at] = v);
+    if (e.$ === "d") return keep(new Date(e.v));
+    if (e.$ === "x") return keep(new RegExp(e.s, e.f));
+    if (e.$ === "a") return keep(new Uint8Array(e.v).buffer);
+    if (e.$ === "t") {
+      const View = g[e.c] ?? Uint8Array, bytes = new Uint8Array(e.v).buffer;
+      return keep(View === DataView ? new DataView(bytes) : new View(bytes));
+    }
+    if (e.$ === "m") { const m = keep(new Map()); for (const [k, v] of e.v) m.set(dec(k), dec(v)); return m; }
+    if (e.$ === "s") { const s = keep(new Set()); for (const v of e.v) s.add(dec(v)); return s; }
+    if (e.$ === "B") return keep(new g.Blob([e.v], { type: e.t }));
+    if (e.$ === "e") { const x = keep(new (g[e.n] ?? Error)(e.m)); return x; }
+    if (e.$ === "A") { const a = keep([]); for (const v of e.v) a.push(dec(v)); return a; }
+    const o = keep({});
+    for (const [k, v] of e.v) Object.defineProperty(o, k, { value: dec(v), writable: true, enumerable: true, configurable: true });
+    return o;
+  };
+  return dec(JSON.parse(text));
+};
+const portMap = new Map();
 class MessagePort extends EventTarget {
-  _handler(t) { return this["on" + t]; }
-  postMessage(data) {
-    const other = this._other;
-    setTimeout(() => other && other.dispatchEvent(new g.MessageEvent("message", { data })), 0);
+  constructor(id) { super(); this._id = id; this._queue = []; this._on = false; portMap.set(id, this); }
+  _handler(t) { return this["_on" + t]; }
+  get onmessage() { return this._onmessage ?? null; }
+  set onmessage(f) { this._onmessage = f; this.start(); }
+  get onmessageerror() { return this._onmessageerror ?? null; }
+  set onmessageerror(f) { this._onmessageerror = f; }
+  postMessage(data, transfer) { if (portMap.get(this._id) === this) transferring(data, transfer, (text, ids) => rz("portPost", this._id, text, ids)); }
+  start() {
+    if (this._on) return;
+    this._on = true;
+    for (const m of this._queue.splice(0)) setTimeout(() => this._deliver(m), 0);
   }
-  start() {}
-  close() { this._other = null; }
+  _deliver([data, ids]) {
+    const ports = ids.map((id) => new MessagePort(id));
+    const event = new g.MessageEvent("message");
+    Object.assign(event, { data: decode(data, ports), ports, origin: "", source: null });
+    this.dispatchEvent(event);
+  }
+  close() { portMap.delete(this._id); }
+}
+// Encode, send, and give up the ports that went along.
+function transferring(data, transfer, send) {
+  const list = Array.isArray(transfer) ? transfer : transfer?.transfer ?? [];
+  const ports = list.filter((p) => p instanceof MessagePort);
+  send(encode(data, ports), ports.map((p) => p._id));
+  for (const p of ports) {
+    portMap.delete(p._id);
+    for (const [queued, ids] of p._queue.splice(0)) rz("portForward", p._id, queued, ids);
+  }
 }
 g.MessagePort = MessagePort;
 g.MessageChannel = class MessageChannel {
-  constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._other = this.port2; this.port2._other = this.port1; }
+  constructor() {
+    const [a, b] = rz("channel");
+    this.port1 = new MessagePort(a);
+    this.port2 = new MessagePort(b);
+  }
+};
+const selfId = rz("self");
+const proxies = new Map();
+const postTo = (id, data, target, transfer) => transferring(data, transfer, (text, ids) => rz("post", id, text, target, ids));
+// All that one document may see of another's window.
+// An empty frame that the sandbox does not cut off is part of this document.
+function isBlankFrame(frame) {
+  const src = frame.getAttribute("src"), sandbox = frame.getAttribute("sandbox");
+  return (!src || src === "about:blank") && !frame.hasAttribute("srcdoc") && (sandbox === null || /(^|\s)allow-same-origin(\s|$)/i.test(sandbox));
+}
+const blankWindows = new Map();
+function blankWindow(id, frame) {
+  let w = blankWindows.get(id);
+  if (w) return w;
+  w = rz("blankWindow");
+  w.document = w.document.implementation.createHTMLDocument();
+  w.document.defaultView = w;
+  w.parent = g;
+  w.top = g.top;
+  w.frameElement = frame;
+  // Only this window's timers and network are served by the browser.
+  for (const k of ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "fetch", "XMLHttpRequest", "WebSocket", "Worker"]) w[k] = g[k];
+  w.postMessage = (data) => g.setTimeout(() => w.dispatchEvent(Object.assign(new w.MessageEvent("message"), { data, source: g, origin: g.location.origin })), 0);
+  blankWindows.set(id, w);
+  return w;
+}
+function windowProxy(id) {
+  if (id === selfId) return g;
+  let p = proxies.get(id);
+  if (!p) {
+    p = {
+      postMessage(data, target = "/", transfer) {
+        const options = typeof target === "object" && target !== null;
+        postTo(id, data, String(options ? target.targetOrigin ?? "/" : target), options ? target.transfer : transfer);
+      },
+      closed: false, length: 0, focus() {}, blur() {}, close() {},
+    };
+    p.window = p.self = p.frames = p;
+    proxies.set(id, p);
+  }
+  return p;
+}
+g.postMessage = (data, target = "/", transfer) => {
+  const options = typeof target === "object" && target !== null;
+  postTo(selfId, data, String(options ? target.targetOrigin ?? "/" : target), options ? target.transfer : transfer);
+};
+Object.defineProperty(Element.prototype, "contentWindow", { configurable: true, get() {
+  if (this.localName !== "iframe") return undefined;
+  const id = rz("frameId", this._id);
+  if (id === null) return null;
+  return isBlankFrame(this) ? blankWindow(id, this) : windowProxy(id);
+} });
+// Only an empty frame's own document is handed out; loaded pages run apart.
+Object.defineProperty(Element.prototype, "contentDocument", { configurable: true, get() {
+  if (this.localName !== "iframe") return undefined;
+  return isBlankFrame(this) ? this.contentWindow?.document ?? null : null;
+} });
+
+const blobs = new Map();
+let nextBlob = 1;
+g.URL.createObjectURL = (blob) => {
+  const url = "blob:" + g.location.origin + "/" + selfId + "-" + nextBlob++;
+  blobs.set(url, blob);
+  if (blob instanceof g.Blob) rz("blobPut", url, blob._text);
+  return url;
+};
+g.URL.revokeObjectURL = (url) => { blobs.delete(String(url)); rz("blobDrop", String(url)); };
+const network = g.fetch;
+g.fetch = function fetch(input, init) {
+  const blob = blobs.get(String(input?.url ?? input));
+  return blob ? Promise.resolve(new Response(blob._text, { headers: { "content-type": blob.type } })) : network(input, init);
+};
+const workers = new Map();
+g.Worker = class Worker extends EventTarget {
+  constructor(url, options = {}) {
+    super();
+    const address = String(url);
+    const blob = address.startsWith("blob:") ? blobs.get(address) : null;
+    this._id = rz("workerNew", address, blob ? blob._text : null, options.type === "module", String(options.name ?? ""));
+    workers.set(this._id, this);
+  }
+  _handler(t) { return this["on" + t]; }
+  postMessage(data, transfer) { if (workers.has(this._id)) postTo(this._id, data, "*", transfer); }
+  terminate() { rz("workerTerminate", this._id); workers.delete(this._id); }
 };
 g.BroadcastChannel = class BroadcastChannel extends EventTarget {
   constructor(name) { super(); this.name = String(name); }
@@ -425,8 +597,7 @@ define(Element.prototype, "tabIndex", function () { return +(this.getAttribute("
   function (v) { this.setAttribute("tabindex", v); });
 define(HTMLTemplate(), "content", function () {
   if (this.localName !== "template") return this.getAttribute("content") ?? "";
-  if (!this._content) { this._content = g.document.createDocumentFragment(); for (const c of this.childNodes) this._content.appendChild(c); }
-  return this._content;
+  return wrap(rz("templateContent", this._id));
 }, function (v) { this.setAttribute("content", v); });
 function HTMLTemplate() { return Element.prototype; }
 Object.assign(Element.prototype, {
@@ -631,3 +802,226 @@ define(g.ShadowRoot.prototype, "innerHTML", () => "", function (v) {
 Element.prototype.attachInternals = function () {
   return { shadowRoot: this.shadowRoot, form: null, states: new Set(), setFormValue() {}, setValidity() {}, checkValidity: () => true, reportValidity: () => true };
 };
+
+// ---- interface objects ----
+// Type checks for objects Rhyzen already hands out. APIs that do not exist
+// (workers, IndexedDB, WebGL, WebAssembly) are left undefined on purpose, so
+// that sites take their fallback.
+{
+  const kind = (name, test) => { g[name] ??= class { static [Symbol.hasInstance](v) { return v != null && test(v); } }; };
+  const collection = (v) => Array.isArray(v) || (typeof v === "object" && typeof v.length === "number" && typeof v.item === "function");
+  for (const name of ["NodeList", "HTMLCollection", "HTMLFormControlsCollection", "HTMLOptionsCollection", "RadioNodeList", "FileList", "StyleSheetList"]) kind(name, collection);
+  kind("DOMTokenList", (v) => typeof v.add === "function" && typeof v.toggle === "function");
+  kind("NamedNodeMap", (v) => typeof v.getNamedItem === "function");
+  kind("CSSStyleDeclaration", (v) => typeof v.setProperty === "function" && typeof v.getPropertyValue === "function");
+  kind("DOMStringMap", (v) => typeof v === "object");
+  kind("Window", (v) => v === g);
+  kind("Storage", (v) => v === g.localStorage || v === g.sessionStorage);
+  kind("Navigator", (v) => v === g.navigator);
+  kind("Location", (v) => v === g.location);
+  kind("History", (v) => v === g.history);
+  kind("Screen", (v) => v === g.screen);
+  kind("Performance", (v) => v === g.performance);
+  kind("Crypto", (v) => v === g.crypto);
+  kind("CustomElementRegistry", (v) => v === g.customElements);
+  kind("DocumentType", (v) => v.nodeType === 10);
+  kind("Attr", (v) => v.ownerElement !== undefined && typeof v.name === "string");
+  for (const [name, tags] of Object.entries({
+    HTMLBRElement: "br", HTMLBaseElement: "base", HTMLDListElement: "dl", HTMLDataElement: "data", HTMLDataListElement: "datalist",
+    HTMLEmbedElement: "embed", HTMLFieldSetElement: "fieldset", HTMLHRElement: "hr", HTMLHeadingElement: "h1 h2 h3 h4 h5 h6",
+    HTMLLegendElement: "legend", HTMLMapElement: "map", HTMLMenuElement: "menu", HTMLMeterElement: "meter", HTMLModElement: "ins del",
+    HTMLOListElement: "ol", HTMLObjectElement: "object", HTMLOptGroupElement: "optgroup", HTMLOutputElement: "output",
+    HTMLPictureElement: "picture", HTMLPreElement: "pre", HTMLProgressElement: "progress", HTMLQuoteElement: "blockquote q",
+    HTMLSourceElement: "source", HTMLTableCellElement: "td th", HTMLTableRowElement: "tr", HTMLTableSectionElement: "thead tbody tfoot",
+    HTMLTimeElement: "time", HTMLTitleElement: "title", HTMLTrackElement: "track", SVGSVGElement: "svg", SVGGraphicsElement: "svg g path circle rect",
+  })) {
+    const set = new Set(tags.split(" "));
+    kind(name, (v) => v instanceof Element && set.has(v.localName));
+  }
+  g.DOMException ??= class DOMException extends Error {
+    constructor(message = "", name = "Error") {
+      super(message);
+      Object.defineProperty(this, "name", { configurable: true, writable: true, value: name });
+      this.code = { IndexSizeError: 1, HierarchyRequestError: 3, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, SecurityError: 18, AbortError: 20, QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25 }[name] ?? 0;
+    }
+  };
+  for (const [name, value] of Object.entries({ name: "", status: "", closed: false, length: 0, frameElement: null, opener: null, screenX: 0, screenY: 0, crossOriginIsolated: false })) {
+    if (!(name in g)) g[name] = value;
+  }
+  g.frames ??= g;
+}
+
+// ---- select and option ----
+{
+  const options = (s) => [...s.querySelectorAll("option")];
+  const extend = (name, descriptor) => { if (!(name in Element.prototype)) Object.defineProperty(Element.prototype, name, { configurable: true, ...descriptor }); };
+  extend("options", { get() { return this.localName === "select" || this.localName === "datalist" ? options(this) : undefined; } });
+  extend("selectedOptions", { get() { if (this.localName !== "select") return undefined; const all = options(this); const chosen = all.filter((o) => o.selected); return chosen.length || this.hasAttribute("multiple") ? chosen : all.slice(0, 1); } });
+  extend("selectedIndex", {
+    get() { if (this.localName !== "select") return undefined; const all = options(this); const at = all.findIndex((o) => o.selected); return at >= 0 ? at : all.length ? 0 : -1; },
+    set(v) { if (this.localName === "select") options(this).forEach((o, i) => o.toggleAttribute("selected", i === Number(v))); },
+  });
+  extend("add", { writable: true, value(option, before) { this.insertBefore(option, (typeof before === "number" ? options(this)[before] : before) ?? null); } });
+  extend("text", { get() { return this.textContent; }, set(v) { this.textContent = v; } });
+}
+
+// ---- streams ----
+// Without backpressure: chunks queue until they are read.
+{
+  class ReadableStream {
+    constructor(source = {}) {
+      this._queue = []; this._waiting = []; this._state = "open"; this._reader = null; this._source = source; this._pulling = false;
+      const stream = this;
+      this._controller = {
+        get desiredSize() { return 1 - stream._queue.length; },
+        enqueue(chunk) {
+          if (stream._state !== "open") throw new TypeError("stream is not open");
+          const next = stream._waiting.shift();
+          next ? next.resolve({ done: false, value: chunk }) : stream._queue.push(chunk);
+        },
+        close() { if (stream._state === "open") { stream._state = "closed"; stream._waiting.splice(0).forEach((w) => w.resolve({ done: true, value: undefined })); } },
+        error(reason) { if (stream._state === "open") { stream._state = "errored"; stream._error = reason; stream._queue.length = 0; stream._waiting.splice(0).forEach((w) => w.reject(reason)); } },
+      };
+      this._started = Promise.resolve(source.start?.(this._controller));
+      this._started.catch((e) => this._controller.error(e));
+    }
+    get locked() { return this._reader !== null; }
+    _read() {
+      if (this._queue.length) return Promise.resolve({ done: false, value: this._queue.shift() });
+      if (this._state === "closed") return Promise.resolve({ done: true, value: undefined });
+      if (this._state === "errored") return Promise.reject(this._error);
+      const result = new Promise((resolve, reject) => this._waiting.push({ resolve, reject }));
+      this._pull();
+      return result;
+    }
+    _pull() {
+      if (this._pulling || !this._source.pull) return;
+      this._pulling = true;
+      this._started.then(() => this._state === "open" && this._source.pull(this._controller)).then(
+        () => { this._pulling = false; if (this._waiting.length) this._pull(); },
+        (e) => this._controller.error(e),
+      );
+    }
+    getReader() {
+      if (this._reader) throw new TypeError("stream is locked");
+      const stream = this;
+      const reader = {
+        read() { return stream._reader === reader ? stream._read() : Promise.reject(new TypeError("reader was released")); },
+        releaseLock() { if (stream._reader === reader) stream._reader = null; },
+        cancel(reason) { return stream._cancel(reason); },
+        get closed() { return stream._started.then(() => undefined); },
+      };
+      return (this._reader = reader);
+    }
+    _cancel(reason) {
+      this._queue.length = 0;
+      this._controller.close();
+      return Promise.resolve(this._source.cancel?.(reason)).then(() => undefined);
+    }
+    cancel(reason) { return this.locked ? Promise.reject(new TypeError("stream is locked")) : this._cancel(reason); }
+    async pipeTo(destination) {
+      const reader = this.getReader(), writer = destination.getWriter();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await writer.write(value);
+        }
+        await writer.close();
+      } catch (e) {
+        await writer.abort(e);
+        throw e;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    pipeThrough({ writable, readable }) { this.pipeTo(writable).catch(() => {}); return readable; }
+    tee() {
+      const reader = this.getReader(), ends = [];
+      const pull = () => reader.read().then(({ done, value }) => ends.forEach((c) => (done ? c.close() : c.enqueue(value))));
+      return [0, 1].map(() => new ReadableStream({ start: (c) => { ends.push(c); }, pull }));
+    }
+    async *[Symbol.asyncIterator]() {
+      const reader = this.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return;
+          yield value;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+  }
+  class WritableStream {
+    constructor(sink = {}) { this._sink = sink; this._tail = Promise.resolve(sink.start?.(this)); }
+    getWriter() {
+      const then = (step) => (this._tail = this._tail.then(step));
+      return {
+        ready: Promise.resolve(),
+        write: (chunk) => then(() => this._sink.write?.(chunk, this)),
+        close: () => then(() => this._sink.close?.()),
+        abort: (reason) => Promise.resolve(this._sink.abort?.(reason)),
+        releaseLock() {},
+      };
+    }
+  }
+  class TransformStream {
+    constructor(transformer = {}) {
+      let out;
+      this.readable = new ReadableStream({ start: (c) => { out = c; } });
+      const controller = { enqueue: (chunk) => out.enqueue(chunk), error: (e) => out.error(e), terminate: () => out.close() };
+      this.writable = new WritableStream({
+        start: () => transformer.start?.(controller),
+        write: (chunk) => (transformer.transform ? transformer.transform(chunk, controller) : controller.enqueue(chunk)),
+        close: async () => { await transformer.flush?.(controller); out.close(); },
+        abort: (e) => out.error(e),
+      });
+    }
+  }
+  g.ReadableStream = ReadableStream;
+  g.WritableStream = WritableStream;
+  g.TransformStream = TransformStream;
+  g.TextDecoderStream = class TextDecoderStream extends TransformStream {
+    constructor(label) {
+      // A character split between two chunks is held back for the next one.
+      const decoder = new g.TextDecoder(label);
+      let rest = new Uint8Array(0);
+      super({
+        transform(chunk, c) {
+          const bytes = new Uint8Array(rest.length + chunk.byteLength);
+          bytes.set(rest);
+          bytes.set(ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : new Uint8Array(chunk), rest.length);
+          let end = bytes.length, start = end - 1;
+          while (start >= 0 && end - start < 4 && (bytes[start] & 0xc0) === 0x80) start--;
+          const lead = bytes[start];
+          const need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+          if (start >= 0 && end - start < need) end = start;
+          rest = bytes.slice(end);
+          if (end) c.enqueue(decoder.decode(bytes.subarray(0, end)));
+        },
+        flush(c) { if (rest.length) c.enqueue(decoder.decode(rest)); },
+      });
+      this.encoding = "utf-8";
+    }
+  };
+  g.TextEncoderStream = class TextEncoderStream extends TransformStream {
+    constructor() {
+      const encoder = new g.TextEncoder();
+      super({ transform(chunk, c) { c.enqueue(encoder.encode(String(chunk))); } });
+      this.encoding = "utf-8";
+    }
+  };
+  // The whole body has arrived by now, so it comes as one chunk.
+  Object.defineProperty(Response.prototype, "body", {
+    configurable: true,
+    get() {
+      if (this._empty) return null;
+      this._stream ??= new ReadableStream({
+        start: (c) => { this.bodyUsed = true; if (this._body) c.enqueue(new g.TextEncoder().encode(this._body)); c.close(); },
+      });
+      return this._stream;
+    },
+  });
+}

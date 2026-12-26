@@ -1,7 +1,7 @@
 //! Operations behind `__rz(op, ...)`.
 
 use crate::canvas::{self, Canvas, Segment};
-use crate::{Action, Completion, HostData, Host};
+use crate::{Action, Completion, HostData, Host, Letter, agents};
 use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::property::Attribute;
@@ -79,6 +79,10 @@ fn clone(host: &mut Host, n: NodeId, deep: bool) -> JsResult<NodeId> {
         // Iterative so that deep trees cannot overflow the stack.
         let mut work = vec![(n, copy)];
         while let Some((from, to)) = work.pop() {
+            if host.doc.tag(from) == Some("template") {
+                let pair = (host.doc.template_content(from), host.doc.template_content(to));
+                work.push(pair);
+            }
             let children: Vec<NodeId> = host.doc.children(from).collect();
             for c in children {
                 if host.doc.len() >= MAX_NODES {
@@ -131,12 +135,81 @@ pub(crate) fn call(_: &JsValue, values: &[JsValue], cx: &mut Context) -> JsResul
         let source = format!("(function (event) {{\n{body}\n}})");
         return a.cx.eval(Source::from_bytes(source.as_str()));
     }
+    if matches!(&*op, "post" | "portPost" | "portForward") {
+        let first = a.value(1).to_number(a.cx)?;
+        let data = a.str(2)?;
+        if data.len() > 8 << 20 {
+            return Err(error("message too large"));
+        }
+        let target = if op == "post" { a.str(3)? } else { String::new() };
+        let list = a.value(if op == "post" { 4 } else { 3 });
+        let mut ports = Vec::new();
+        if let Some(list) = list.as_object() {
+            let list = JsArray::from_object(list.clone())?;
+            for i in 0..list.length(a.cx)?.min(32) {
+                ports.push(list.get(i, a.cx)?.to_number(a.cx)? as u64);
+            }
+        }
+        let host = shared.borrow();
+        match &*op {
+            "post" => {
+                let origin = host.origin();
+                let target_origin = match &*target {
+                    "*" => target,
+                    "/" => origin.clone(),
+                    url => Url::parse(url)
+                        .map_err(|_| JsNativeError::syntax().with_message("invalid target origin"))?
+                        .origin()
+                        .ascii_serialization(),
+                };
+                let to = first as u32;
+                let ports = host.router.transfer(&ports, host.id, to);
+                host.router.send(to, Letter::Message { data, origin, target_origin, source: host.id, ports });
+            }
+            "portPost" => host.router.post(host.id, first as u64, data, &ports),
+            _ => host.router.forward(host.id, first as u64, data, &ports),
+        }
+        return Ok(JsValue::undefined());
+    }
+    // An empty same-origin frame has a window of its own in this engine, with
+    // fresh built-ins, which its parent may use directly.
+    if op == "blankWindow" {
+        {
+            let mut host = shared.borrow_mut();
+            if host.blank_windows >= 32 {
+                return Err(error("too many frames"));
+            }
+            host.blank_windows += 1;
+        }
+        let cx = a.cx;
+        let realm = cx.create_realm()?;
+        let outer = cx.enter_realm(realm);
+        let window = crate::install(cx).map(|_| JsValue::from(cx.global_object()));
+        cx.enter_realm(outer);
+        return window;
+    }
+    if op == "importScript" {
+        let target = a.str(1)?;
+        let (fetcher, tokio, request) = {
+            let host = shared.borrow();
+            let url = host.url.join(&target).map_err(|_| error("invalid script address"))?;
+            if !host.policy.allows_loaded_script(&host.url, &url, None) {
+                return Err(error("script blocked by Content Security Policy"));
+            }
+            (host.fetcher.clone(), host.tokio.clone(), Request::get(url, Kind::Active, Some(host.url.clone())))
+        };
+        let response = tokio.block_on(fetcher.fetch(request)).map_err(|e| error(&e.to_string()))?;
+        if !response.status.is_success() || !response.content_type().contains("javascript") {
+            return Err(error("importScripts: not a script"));
+        }
+        return a.cx.eval(Source::from_bytes(response.text().as_bytes()));
+    }
     // Converting arguments may run script (`toString`), which calls back here,
     // so arguments are converted before the host is borrowed mutably.
     let strings: Vec<Option<String>> = match &*op {
         "log" | "setAttr" | "removeAttr" | "setText" | "setHtml" | "query" | "matches" | "byId" | "createElement" | "createText"
         | "createComment" | "setCookie" | "navigate" | "setUrl" | "resolve" | "parseUrl" | "attr" | "wsOpen" | "wsSend"
-        | "storageGet" | "storageSet" | "storageRemove" | "storageClear" | "storageKeys" | "fetch" | "draw" => (1..a.values.len())
+        | "blobPut" | "blobDrop" | "workerNew" | "storageGet" | "storageSet" | "storageRemove" | "storageClear" | "storageKeys" | "fetch" | "draw" => (1..a.values.len())
             .map(|i| if a.value(i).is_object() { Ok(None) } else { a.opt_str(i) })
             .collect::<JsResult<_>>()?,
         _ => Vec::new(),
@@ -218,7 +291,20 @@ pub(crate) fn call(_: &JsValue, values: &[JsValue], cx: &mut Context) -> JsResul
                 .chain(host.doc.descendants(n))
                 .filter(|&d| host.doc.tag(d) == Some("script"))
                 .collect();
-            host.inserted.extend(found);
+            host.inserted.extend(found.into_iter().filter(|d| !host.inert.contains(d)));
+            JsValue::undefined()
+        }
+        "templateContent" => {
+            let n = a.node(1, host)?;
+            JsValue::from(host.doc.template_content(n).0)
+        }
+        "written" => {
+            let n = a.node(1, host)?;
+            let scripts: Vec<NodeId> = host.doc.descendants(n).filter(|&d| host.doc.tag(d) == Some("script")).collect();
+            for d in scripts {
+                host.inert.remove(&d);
+                host.written.insert(d);
+            }
             JsValue::undefined()
         }
         "clone" => {
@@ -278,6 +364,8 @@ pub(crate) fn call(_: &JsValue, values: &[JsValue], cx: &mut Context) -> JsResul
                 return Err(error("too many DOM nodes"));
             }
             rz_dom::parse_fragment_into(&mut host.doc, n, &s(2));
+            let scripts: Vec<NodeId> = host.doc.descendants(n).filter(|&d| host.doc.tag(d) == Some("script")).collect();
+            host.inert.extend(scripts);
             JsValue::undefined()
         }
         "query" | "matches" => {
@@ -328,6 +416,58 @@ pub(crate) fn call(_: &JsValue, values: &[JsValue], cx: &mut Context) -> JsResul
             a.array(vec![f64::from(v.0).into(), f64::from(v.1).into()])
         }
         "url" => string(host.url.as_str()),
+        "self" => JsValue::from(host.id),
+        "channel" => match host.router.channel(host.id) {
+            Some((x, y)) => a.array(vec![JsValue::from(x as f64), JsValue::from(y as f64)]),
+            None => return Err(error("too many message ports")),
+        },
+        "frameId" => {
+            let n = a.node(1, host)?;
+            let connected = host.doc.tag(n) == Some("iframe") && host.doc.ancestors(n).any(|p| p == NodeId::DOCUMENT);
+            if connected { JsValue::from(host.frame_id(n)) } else { JsValue::null() }
+        }
+        "workerNew" => {
+            let url = host.url.join(&s(1)).map_err(|_| error("invalid worker address"))?;
+            let script = match (url.scheme(), strings.get(1).cloned().flatten()) {
+                ("blob", Some(text)) => agents::Script::Text(text),
+                ("http" | "https" | "file", _) if url.origin() == host.url.origin() || url.scheme() == "file" && host.url.scheme() == "file" => {
+                    agents::Script::Url(url.clone())
+                }
+                ("data", _) => agents::Script::Url(url.clone()),
+                _ => return Err(error("SecurityError: a worker must come from this origin")),
+            };
+            if !host.policy.allows_worker(&host.url, &url) {
+                return Err(error("SecurityError: worker blocked by Content Security Policy"));
+            }
+            let module = a.value(3).to_boolean();
+            let name = a.value(4).as_string().map(|s| s.to_std_string_lossy()).unwrap_or_default();
+            match agents::spawn_worker(host, script, url, module, name) {
+                Some(id) => JsValue::from(id),
+                None => return Err(error("too many workers")),
+            }
+        }
+        "blobPut" => {
+            if host.blobs.len() < 256 && s(2).len() <= 8 << 20 {
+                host.blobs.insert(s(1), s(2));
+            }
+            JsValue::undefined()
+        }
+        "blobDrop" => {
+            host.blobs.remove(&s(1));
+            JsValue::undefined()
+        }
+        "workerTerminate" => {
+            let id = a.value(1).as_number().unwrap_or(0.0) as u32;
+            if host.workers.contains(&id) {
+                host.workers.retain(|&w| w != id);
+                host.router.send(id, Letter::Terminate);
+            }
+            JsValue::undefined()
+        }
+        "close" => {
+            host.closed = true;
+            JsValue::undefined()
+        }
         "cookie" => string(host.fetcher.script_cookies(&host.url)),
         "setCookie" => {
             host.fetcher.set_script_cookie(&host.url, &s(1));
@@ -451,6 +591,24 @@ pub(crate) fn call(_: &JsValue, values: &[JsValue], cx: &mut Context) -> JsResul
                 }
             }
             let fetcher = host.fetcher.clone();
+            // Id 0 is a synchronous XMLHttpRequest: wait here for the answer.
+            if id == 0 {
+                host.in_flight -= 1;
+                let tokio = host.tokio.clone();
+                let response = tokio.block_on(fetcher.fetch(request)).map_err(|e| error(&e.to_string()))?;
+                let headers: String = response
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "set-cookie")
+                    .map(|(k, v)| format!("{k}: {}\r\n", v.to_str().unwrap_or("")))
+                    .collect();
+                let out = vec![
+                    JsValue::from(response.status.as_u16()),
+                    string(&response.text()),
+                    string(&headers),
+                ];
+                return Ok(a.array(out));
+            }
             let done = host.completions.clone();
             host.tokio.spawn(async move {
                 let result = fetcher.fetch(request).await;

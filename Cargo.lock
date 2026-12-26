@@ -3892,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "rhyzen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "gleam",
@@ -4052,7 +4052,7 @@ checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
 
 [[package]]
 name = "rz-css"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app_units",
  "cssparser",
@@ -4071,14 +4071,14 @@ dependencies = [
 
 [[package]]
 name = "rz-dom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "html5ever",
 ]
 
 [[package]]
 name = "rz-js"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "boa_engine",
@@ -4095,7 +4095,7 @@ dependencies = [
 
 [[package]]
 name = "rz-layout"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fontdb",
  "rustybuzz",
@@ -4107,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "rz-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -4130,7 +4130,7 @@ dependencies = [
 
 [[package]]
 name = "rz-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "redb",
 ]

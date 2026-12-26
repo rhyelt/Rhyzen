@@ -8,8 +8,28 @@ on:
 permissions:
   contents: read
 
+# Every push is tested with the quick `fast` profile. The optimised binaries are
+# only built on request ("Run workflow"), once the tests pass.
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Update Rust
+        run: rustup update stable && rustup default stable
+      - name: Test
+        run: cargo test --profile fast --workspace --locked
+
   build:
+    needs: test
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -21,7 +41,7 @@ jobs:
             file: rhyzen.exe
             name: rhyzen-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - name: Install libraries
@@ -30,17 +50,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake libfontconfig1-dev libfreetype-dev \
             libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            xvfb libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
       - name: Install NASM
         if: runner.os == 'Windows'
         run: choco install nasm -y && echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
       - name: Update Rust
-        run: rustup update stable && rustup default stable
-      - name: Build
-        run: cargo build --release --locked
+        run: rustup update stable && rustup default stable && rustup component add llvm-tools-preview
+      # Windows runners have no OpenGL the browser can use; Mesa renders in
+      # software, for the training runs only. It is not shipped.
+      - name: Install software OpenGL
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          /c/msys64/usr/bin/pacman -Sy --noconfirm mingw-w64-x86_64-mesa
+          echo "RHYZEN_TRAIN_DLLS=C:/msys64/mingw64/bin" >> "$GITHUB_ENV"
+      - name: Profile-guided build
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s "-screen 0 1280x900x24" tools/pgo/build.sh
+      - name: Profile-guided build
+        if: runner.os == 'Windows'
+        shell: bash
+        run: tools/pgo/build.sh
       - name: Rename
         shell: bash
-        run: mv "target/release/${{ matrix.file }}" "${{ matrix.name }}"
+        run: mv "target/pgo/use/release/${{ matrix.file }}" "${{ matrix.name }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
